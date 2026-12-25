@@ -1,0 +1,1987 @@
+// Mandarin SRS phone app (S4 + S5 sync + S6): Home, L0 intro, L1 listen, Reveal, Done, Settings (with Sync and Export),
+// Placement and the daily tone block; S7 sentence playback, Flag and coach banners. S6 data is loaded with the session, so the first clip of a placement part or a
+// tone block also plays synchronously inside the tap.
+// S8: Home -> Paste (privacy warning, then pastes.savePaste) and Settings -> Pasted texts (purge); correction cards.
+// S10: the ladder's screens (L2 recall sound, L3 audio cloze, L4 produce, R read) and "For Gemini today" on Home.
+// S9: kanji display by class, false-friend banner, "didn't recognize a character", Home -> Stats (weak tags); tag stats are
+// refreshed and snapshotted for the laptop at session load, after a tone block and after placement.
+// S11: Home offers the Sunday listening probe and the 14-day transfer check (probe.js: one event each, no FSRS
+// writes); Stats is the dashboard (dashboard.js); Settings -> Log HSK mock.
+// No innerHTML, textContent only. Sync runs after the tap that triggers it, never before player.play().
+// iOS audio rule: the first clip of a session plays synchronously inside the Start tap (the session is already loaded
+// when Home shows), and the next card's clip starts inside the grade tap before the write promise is awaited.
+import { createSession, ffButton } from './session.js';
+import * as sched from './sched.js';
+import { IdbStore } from './store_idb.js';
+import { DevAudio, PackAudio, Player } from './audio.js';
+import { dayKey } from './day.js';
+import { uuidv7, clampInt, parseClock } from './util.js';
+import { pinyinView, sentenceView } from './pinyin_view.js';
+import { unlock, BadPassphrase } from './crypt.js';
+import { createGitHub } from './github.js';
+import { drainErrorText } from './outbox.js';
+import { loadKeystore, forget, isConfigured } from './keystore.js';
+import { createSyncer, saveTarget, syncStatus, exportAll, requestPersist, storageEstimate, coachBanners } from './sync.js';
+import { createToneBlock, toneWords, playableWords, lapsePool } from './tone_block.js';
+import { refreshTagStats, snapshotTagStats } from './tags.js';
+import { privacyHits, lexiconOf, isCorrection } from './intake.js';
+import { savePaste, listPastes, purgePaste, topMistakes, findDuplicate, correctionLists, geminiText, PURGE_NOTE } from './pastes.js';
+import { mature } from './ladder.js';
+import { createPartA, buildPartB, buildPartC, seedFromPlacement, studiedIds } from './placement.js';
+import { foldStatus, applyStatus } from './fold.js';
+import { computeDashboard, planLines } from './dashboard.js';
+import { probeOffer, transferOffer, checkEvent, mockPayload } from './probe.js';
+
+const APP_VER = 'S7-dev';
+const DB_NAME = 'mandarin_srs';
+const DEFAULTS = { new_per_day: 15, budget_min: 60, /* James 12-24: 15 new words a day; sim says ~55-60 min */ zero_new_weekday: null, probable_per_day: 15, tone_colors: true, fuzz: true, tone_min: 5, cloze_input: 'pick' };
+const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+const root = document.getElementById('app');
+
+// ---- dev clock: ?clock=+36h | +3d | -2h | +30m (C4: only honoured on 127.0.0.1 / localhost, never on Pages) ----
+const clock = parseClock(new URLSearchParams(location.search).get('clock'), location.hostname);
+const now = () => Date.now() + clock.offset;
+
+// ---- state ----
+const ui = { view: 'home', typed: '', revealed: false, pre: null, err: null, msg: null, home: null, summary: null, seed: null, loading: true, fatal: null, sync: null, syncMsg: '', saved: null, storage: null, s6: null, tone: null, place: null, paste: null, pastes: null, stats: null, dash: null, weekly: null, offers: {}, offersDay: null, check: null };
+let store, session, audio, player, settings, device, syncer;
+let audioPacks = ''; // names of the packs the current PackAudio was built from
+let schedParams = ''; // the sched.params the scheduler was last initialised with
+let sessionChain = Promise.resolve();
+const pending = new Set();
+let failedBase = 0; // failed writes of earlier sessions of this page load (C2: sticky until reload)
+const failedCount = () => failedBase + (session ? session.summary().failed : 0);
+
+// C3: every action handler goes through tap(): taps within 350 ms of a screen change are ignored (double taps).
+const LOCK_MS = 350;
+let lockUntil = 0;
+let lastScreenKey = null;
+const tap = (fn) => (ev) => { if (performance.now() < lockUntil) return undefined; return fn(ev); };
+
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+function btn(label, cls, onclick) {
+  const b = el('button', cls, label);
+  b.type = 'button';
+  if (onclick) b.addEventListener('click', tap(onclick));
+  return b;
+}
+function playClip(id) {
+  const url = id ? audio.url(id) : null; // C8: a missing clip (or a pack without it) is silently skipped
+  if (url) player.play(url);
+}
+// the card's arrival audio; synchronous, so the tap that advanced still counts for iOS
+function playArrival(cur) {
+  if (!cur.arrival.length) { player.stop(); return; } // L2, L4, R: nothing to hear before he answers
+  player.playSequence(cur.arrival.map((id) => (id ? audio.url(id) : null)));
+}
+
+// C1/C2: every store write promise (grade AND introduce) is tracked; a rejection shows the red banner
+function watch(w) {
+  if (!w) return;
+  pending.add(w);
+  w.then(() => pending.delete(w), (e) => {
+    pending.delete(w);
+    ui.err = 'SAVE FAILED, this review may be lost: ' + String((e && e.message) || e);
+    render();
+  });
+}
+function failBanner() {
+  const n = failedCount();
+  return n > 0 ? el('div', 'banner', `${n} review${n === 1 ? '' : 's'} NOT saved`) : null;
+}
+function fail(e) {
+  ui.err = String((e && e.message) || e);
+  render();
+}
+
+// ---- boot ----
+// PackAudio when packs exist, else DevAudio (dev server). Rebuilt only when the pack list changes.
+async function pickAudio() {
+  const names = (await store.packNames()).slice().sort().join();
+  if (audio && names === audioPacks) return;
+  let next = new DevAudio();
+  if (names) { next = new PackAudio(store); await next.init(); }
+  else next.drop((await store.getMeta('purged_clips')) || []);
+  if (audio && audio.revokeAll) audio.revokeAll();
+  audio = next;
+  audioPacks = names;
+}
+
+async function initScheduler(force) {
+  const params = await store.getMeta('sched.params'); // a pull may have brought new ones
+  const tag = JSON.stringify(params || null);
+  if (!force && tag === schedParams) return;
+  await sched.initSched({ params: params || undefined, fuzz: !!settings.fuzz });
+  schedParams = tag;
+}
+
+// serialized: a background sync and a button may both ask for a fresh session
+function makeSession() {
+  const p = sessionChain.then(async () => {
+    await initScheduler(false);
+    await pickAudio();
+    const stats = await updateTagStats(); // before start(): it reads the focus tags
+    const next = createSession({ store, sched, audio, now, settings, device, appVer: APP_VER });
+    const home = await next.start();
+    if (session) failedBase += session.summary().failed;
+    session = next;
+    ui.home = home;
+    await loadS6(stats);
+    ui.sync = await syncStatus(store, now());
+  });
+  sessionChain = p.catch(() => {});
+  return p;
+}
+
+// recompute the weak-spot model (design 8.3) and queue its snapshot for the laptop
+async function updateTagStats() {
+  const list = await refreshTagStats(store, now());
+  await snapshotTagStats(store, list, { now: now(), device });
+  return list;
+}
+
+// everything the placement and tone screens need, read ahead so their Start taps stay synchronous
+async function loadS6(stats) {
+  const [items, cards, reviews, intro, probable, status, hints, rejects, results, pairs, partnerWords, decoys] = await Promise.all([
+    store.allItems(), store.allCards(), store.allReviews(), store.eventsByType('introduce'), store.eventsByType('probable'),
+    store.eventsByType('status'), store.eventsByType('seed_hint'), store.eventsByType('ff_reject'),
+    store.eventsByType('placement_result'), store.getMeta('tone_pairs'), store.getMeta('partner_words'), store.getMeta('decoys'),
+  ]);
+  const [intake, focus, leeches] = await Promise.all([store.eventsByType('intake'), store.getMeta('focus_tags'), store.eventsByType('leech')]);
+  const folded = foldStatus([...intro, ...probable, ...status, ...hints, ...rejects, ...leeches]);
+  ui.s6 = {
+    items: items.map((i) => applyStatus(i, folded.get(i.id))),
+    have: studiedIds(cards),
+    realReview: reviews.some((r) => !r.synthetic),
+    placed: results.length > 0,
+    stats,
+    lapse: lapsePool(reviews, intro, now()),
+    pairs: pairs || [],
+    partnerWords: partnerWords || [],
+    decoys: decoys || [],
+    // read ahead: the Copy tap must write the clipboard synchronously
+    gemini: geminiText({ intakeEvents: intake, focus: focus || [], reviews, items, now: now() }),
+  };
+  // trials only ask what can be heard: a pack without a clip would otherwise play silence
+  const has = (id) => (audio.has ? audio.has(id) : !!audio.url(id)); // has(): no blob URL per clip
+  ui.s6.playable = has;
+  ui.s6.audible = playableWords(ui.s6.items, has);
+  ui.s6.audiblePartners = playableWords(ui.s6.partnerWords, has);
+  ui.s6.toneReady = toneWords(ui.s6.audible).length > 0;
+  await loadOffers(cards, reviews, intro, has);
+}
+
+// read ahead like the tone block, so the check's Start tap stays synchronous
+async function loadOffers(cards, reviews, intro, playable) {
+  const [probes, transfers, flags, sentences, probeSkipped, transferSkipped] = await Promise.all([
+    store.eventsByType('probe'), store.eventsByType('transfer'), store.eventsByType('flag'), store.allSentences(),
+    store.getMeta('probe_skipped'), store.getMeta('transfer_skipped'),
+  ]);
+  const items = ui.s6.items;
+  ui.offersDay = dayKey(now());
+  ui.offers = {
+    probe: probeOffer({ now: now(), items, studied: ui.s6.have, playable, events: probes, skipped: probeSkipped }),
+    transfer: transferOffer({
+      now: now(), items, cards, sentences, reviews, playable, skipped: transferSkipped,
+      events: [...intro, ...transfers, ...flags],
+    }),
+  };
+}
+
+// the end-of-session tone block must see this session's misses and new words; its Start tap stays synchronous
+async function refreshLapse() {
+  try {
+    await Promise.allSettled([...pending]);
+    const [reviews, intro] = await Promise.all([store.allReviews(), store.eventsByType('introduce')]);
+    if (ui.s6) ui.s6.lapse = lapsePool(reviews, intro, now());
+  } catch (e) {
+    fail(e);
+  }
+}
+
+// dev server stand-in for the S6 data of a full bundle (same pattern as the item seed). Fetched once per app load and
+// stored when its `version` changed (a server without one: stored every time).
+async function seedS6() {
+  if (ui.seed !== 'dev') return;
+  try {
+    const res = await fetch(new URL('../api/app/s6', location.href));
+    if (!res.ok) throw new Error(String(res.status));
+    const data = await res.json();
+    if (data.version && data.version === (await store.getMeta('s6_version'))) return;
+    for (const k of ['decoys', 'tone_pairs', 'partner_words']) await store.setMeta(k, data[k] || []);
+    await store.setMeta('s6_version', data.version || null);
+  } catch (_) { /* no dev server or an older one: placement runs without decoys, tone block without pairs */ }
+}
+
+async function seedIfEmpty() {
+  ui.seed = await store.getMeta('seed');
+  if ((await store.countItems()) > 0 || isConfigured(await loadKeystore(store))) return; // words come from sync
+  try {
+    const res = await fetch(new URL('../api/app/items', location.href));
+    if (!res.ok) throw new Error(String(res.status));
+    await store.putItems(await res.json());
+    await store.setMeta('seed', 'dev');
+    ui.seed = 'dev';
+  } catch (_) { // no dev server (the published app): Settings must still open
+    ui.msg = 'No words yet. Set up Sync in Settings.';
+  }
+}
+
+async function boot() {
+  try {
+    store = new IdbStore({ name: DB_NAME });
+    await store.init();
+    device = await store.getMeta('device');
+    if (!device) {
+      device = 'dev-' + crypto.randomUUID().slice(0, 8);
+      await store.setMeta('device', device);
+    }
+    settings = Object.assign({}, DEFAULTS, (await store.getMeta('settings_user')) || {});
+    await initScheduler(true);
+    player = new Player(document.getElementById('player'));
+    await seedIfEmpty();
+    await seedS6();
+    syncer = createSyncer({ store, device, appVer: APP_VER, now });
+    await makeSession();
+  } catch (e) {
+    ui.err = String((e && e.message) || e);
+  }
+  ui.loading = false;
+  render();
+  if (syncer && session) {
+    listenForSync();
+    requestPersist(); // not awaited (A7)
+    syncNow(); // app open
+  }
+}
+
+// ---- sync triggers ----
+async function refreshSession() {
+  if (ui.view === 'home' && !ui.loading) {
+    ui.loading = true; // Start must not run on a session that is being replaced
+    render();
+    try { await makeSession(); } catch (e) { ui.err = String((e && e.message) || e); }
+    ui.loading = false;
+  } else if (ui.view === 'settings') {
+    try { await makeSession(); } catch (e) { ui.err = String((e && e.message) || e); }
+  }
+  // mid-session or on Done: nothing to do, going Home builds a fresh session anyway
+}
+
+async function syncNow({ pull = true } = {}) {
+  let res = null;
+  try {
+    await Promise.allSettled([...pending]);
+    res = await syncer.run({ pull });
+    const got = res.pull;
+    if (got && (got.bundles || got.packs || got.reviews)) {
+      if (got.bundles && (await store.getMeta('bundle_items'))) { await store.setMeta('seed', null); ui.seed = null; }
+      await refreshSession();
+    }
+    ui.sync = await syncStatus(store, now());
+  } catch (e) {
+    res = { status: 'error', error: String((e && e.message) || e) };
+  }
+  if (ui.view === 'home') render(); // never re-render Settings behind his typing
+  return res;
+}
+
+// runs after the current tap handler has returned, so it never delays the next clip
+const syncSoon = (opts) => setTimeout(() => syncNow(opts), 0);
+
+// Probe and transfer offers belong to one study day: after the 04:00 rollover they are withdrawn at once, and Home
+// gets a fresh session (and fresh offers). Away from Home, the next Home render or goHome rebuilds them.
+function checkDay() {
+  if (!ui.offersDay || ui.offersDay === dayKey(now())) return;
+  ui.offers = {};
+  if (ui.view !== 'home' || ui.loading) return;
+  ui.offersDay = null; // one rebuild
+  setTimeout(async () => { await refreshSession(); render(); }, 0);
+}
+
+let lastFocusSync = 0;
+function onVisible() {
+  const day = ui.offersDay;
+  checkDay();
+  if (day !== ui.offersDay && ui.view === 'home') render(); // the old buttons go now, not after the sync
+  if (performance.now() - lastFocusSync < 5000) return; // focus and visibilitychange arrive together
+  lastFocusSync = performance.now();
+  syncNow();
+}
+
+function listenForSync() {
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') {
+      flushTrials(); // a tone block writes every 10 trials; do not lose the rest
+      syncer.onHide().catch(() => {}); // the outbox is the guarantee (A6)
+    }
+    else onVisible();
+  });
+  window.addEventListener('focus', onVisible);
+}
+
+// ---- actions ----
+function onStart() {
+  // Session data is loaded already: everything up to playClip is synchronous, so the tap still counts for iOS.
+  // recheck(): a 'wait' or 'done' state seen on Home may be stale (cards came due while Home was open).
+  const cur = session.recheck();
+  ui.err = null;
+  ui.revealed = false;
+  ui.pre = null;
+  ui.typed = '';
+  if (cur.mode === 'wait') {
+    ui.summary = session.summary();
+    ui.view = 'done';
+    render();
+    refreshLapse();
+    return;
+  }
+  if (cur.mode === 'done') {
+    ui.msg = 'Nothing to do right now.';
+    render();
+    return;
+  }
+  ui.msg = null;
+  ui.view = 'card';
+  render();
+  playArrival(cur);
+}
+
+function afterAdvance() {
+  const cur = session.current();
+  if (cur.mode === 'done' || cur.mode === 'wait') {
+    ui.summary = session.summary();
+    ui.view = 'done';
+    render();
+    refreshLapse();
+    syncSoon({ pull: false }); // session end
+    return;
+  }
+  render();
+  playArrival(cur);
+}
+
+function onIntroduce() {
+  ui.revealed = false;
+  ui.pre = null;
+  let r;
+  try {
+    r = session.introduce(); // synchronous up to the (un-awaited) write
+  } catch (e) {
+    fail(e);
+    return;
+  }
+  watch(r && r.write); // C1: a rejected introduce write shows the same banner as a rejected grade
+  afterAdvance();
+}
+
+// Done screen's Continue (A4): re-check now; a learning card within 60 s of due is served, else stay.
+function onContinue() {
+  const cur = session.recheck();
+  ui.revealed = false;
+  ui.pre = null;
+  if (cur.card) {
+    ui.typed = '';
+    ui.view = 'card';
+    render();
+    playArrival(cur); // inside the tap handler, synchronous
+  } else {
+    ui.summary = session.summary();
+    render();
+  }
+}
+
+function onCommit(kind) {
+  try {
+    const r = session.commit(kind);
+    const set = (v) => {
+      ui.pre = (v && typeof v === 'object') ? (v.prehighlight ?? null) : (v ?? null);
+      ui.revealed = true;
+      render();
+    };
+    if (r && typeof r.then === 'function') r.then(set, fail);
+    else set(r);
+  } catch (e) {
+    fail(e);
+  }
+}
+
+function onAid(kind, clipId) {
+  session.aid(kind);
+  playClip(clipId);
+}
+
+function onFlag() {
+  let res;
+  try {
+    res = session.flag();
+  } catch (e) {
+    fail(e);
+    return;
+  }
+  player.stop();
+  watch(res.write);
+  render();
+}
+
+function onGrade(rating) {
+  let res;
+  try {
+    res = session.grade(rating); // synchronous up to the (un-awaited) write
+  } catch (e) {
+    fail(e);
+    return;
+  }
+  ui.revealed = false;
+  ui.pre = null;
+  ui.typed = '';
+  watch(res && res.write);
+  afterAdvance(); // renders, then starts the next clip before the write settles
+  const n = session.summary().reviews;
+  if (n && n % 20 === 0 && ui.view === 'card') syncSoon({ pull: false });
+}
+
+async function goHome() {
+  ui.view = 'home';
+  ui.err = null;
+  ui.msg = null;
+  ui.tone = null;
+  ui.place = null;
+  ui.paste = null;
+  ui.pastes = null;
+  ui.check = null;
+  ui.loading = true; // render now: the Done screen's buttons must not stay live while the new session loads
+  render();
+  try {
+    await Promise.allSettled([...pending]);
+    await makeSession(); // C5: a fresh session (new id, fresh shown/deferred/tally), not start() on the old one
+  } catch (e) {
+    ui.err = String((e && e.message) || e);
+  }
+  ui.loading = false;
+  render();
+}
+
+// ---- tone trials (daily block and placement Part B share the screen, the logging and the ding) ----
+let audioCtx = null;
+let clipEndedAt = null; // for rt_ms, measured from the end of the clip
+function armClip() {
+  clipEndedAt = null;
+  const el2 = document.getElementById('player');
+  el2.addEventListener('ended', () => { clipEndedAt = performance.now(); }, { once: true });
+}
+const sinceClip = () => (clipEndedAt === null ? 0 : performance.now() - clipEndedAt);
+function playTimed(id) { armClip(); playClip(id); }
+
+function ding() {
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC) return;
+  audioCtx ||= new AC();
+  if (audioCtx.state === 'suspended') audioCtx.resume();
+  const osc = audioCtx.createOscillator();
+  const gain = audioCtx.createGain();
+  osc.frequency.value = 880; // set .value: the constructor default stays 440 Hz otherwise
+  gain.gain.value = 0.15;
+  osc.connect(gain);
+  gain.connect(audioCtx.destination);
+  osc.start();
+  osc.stop(audioCtx.currentTime + 0.08);
+}
+
+const activeBlock = () => (ui.tone && ui.tone.block) || (ui.place && ui.place.block) || null;
+
+function flushTrials() {
+  const block = activeBlock();
+  const events = block ? block.drain() : [];
+  if (!events.length) return Promise.resolve();
+  const w = store.commitBatch({ events });
+  watch(w);
+  return w.catch(() => {});
+}
+
+let unsaved = 0;
+function countTrial() { if (++unsaved >= 10) { unsaved = 0; flushTrials(); } }
+
+const toneLabel = () => `Tone \u00b7 ${settings.tone_min} min`;
+
+// called straight from a tap: everything up to the first play() is synchronous
+function startTone() {
+  const d = ui.s6;
+  const block = createToneBlock({
+    words: d.audible, partnerWords: d.audiblePartners, pairs: d.pairs, stats: d.stats, lapse: d.lapse,
+    now, minutes: settings.tone_min, device,
+  });
+  const trial = block.next();
+  if (!trial) { ui.msg = 'No tone audio yet.'; ui.view = 'home'; render(); return; }
+  unsaved = 0;
+  ui.tone = { block, trial, res: null, picked: null, done: null };
+  ui.err = null;
+  ui.view = 'tone';
+  render();
+  playTimed(trial.clip);
+}
+
+function toneAdvance() {
+  if (ui.view !== 'tone' || !ui.tone || ui.tone.done) return;
+  const trial = ui.tone.block.next();
+  if (!trial) { finishTone(); return; }
+  ui.tone.trial = trial;
+  ui.tone.res = null;
+  ui.tone.picked = null;
+  render();
+  playTimed(trial.clip);
+}
+
+function onToneAnswer(i) {
+  const t = ui.tone;
+  if (t.res) return;
+  t.res = t.block.answer(i, sinceClip());
+  t.picked = i;
+  countTrial();
+  render();
+  if (t.res.correct) {
+    ding();
+    const n = t.trial.n;
+    setTimeout(() => { if (ui.tone === t && t.trial.n === n) toneAdvance(); }, 350);
+  } else {
+    player.playSequence(t.res.playlist.map((id) => audio.url(id)));
+  }
+}
+
+async function finishTone() {
+  const t = ui.tone;
+  t.done = { ...t.block.summary(), accuracy: t.block.accuracy() };
+  player.stop();
+  render();
+  unsaved = 0;
+  await flushTrials();
+  try { await updateTagStats(); } catch (e) { fail(e); }
+  syncSoon({ pull: false });
+}
+
+function pinyinSpans(syl) {
+  const box = el('span', 'opt-py');
+  for (const x of syl) box.appendChild(el('span', 'py t' + (x.t >= 1 && x.t <= 4 ? x.t : 5), x.s));
+  return box;
+}
+
+function trialOptions(trial, picked, onPick) {
+  const box = el('div', 'options');
+  trial.options.forEach((o, i) => {
+    let cls = 'big opt';
+    if (picked !== null && i === trial.answer) cls += ' right';
+    else if (picked === i) cls += ' wrong';
+    const b = el('button', cls);
+    b.type = 'button';
+    if (o.hanzi) b.appendChild(el('span', 'opt-hz', o.hanzi));
+    b.appendChild(pinyinSpans(o.syl));
+    b.addEventListener('click', tap(() => onPick(i)));
+    box.appendChild(b);
+  });
+  return box;
+}
+
+const tagName = (tag) => tag.replace('tone.pair.', '').replace('tone.single.', 'tone ');
+
+function accuracyTable(rows) {
+  const box = el('div', 'acc muted');
+  for (const r of rows) box.appendChild(el('span', 'chip', `${tagName(r.tag)}: ${r.correct}/${r.n}`));
+  return box;
+}
+
+function viewTone() {
+  const f = document.createDocumentFragment();
+  const t = ui.tone;
+  if (t.done) {
+    f.appendChild(el('h1', null, 'Tone block done'));
+    const pct = t.done.n ? Math.round((t.done.correct / t.done.n) * 100) : 0;
+    f.appendChild(el('div', 'big-stat', `${t.done.n} trials \u00b7 ${pct}%`));
+    f.appendChild(accuracyTable(t.done.accuracy));
+    const sticky = failBanner();
+    if (sticky) f.appendChild(sticky);
+    f.appendChild(btn('Home', 'primary big', goHome));
+    return f;
+  }
+  const left = Math.ceil(t.block.summary().msLeft / 1000);
+  f.appendChild(el('div', 'muted', `${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')} left \u00b7 ${t.block.summary().correct}/${t.block.summary().n} right`));
+  f.appendChild(el('div', 'listen', '\u266a'));
+  f.appendChild(btn('Replay', null, () => playClip(t.trial.clip)));
+  f.appendChild(trialOptions(t.trial, t.picked, onToneAnswer));
+  if (t.res && !t.res.correct) f.appendChild(btn('Next', 'primary big', toneAdvance));
+  f.appendChild(accuracyTable(t.block.accuracy()));
+  f.appendChild(btn('Stop', null, finishTone));
+  return f;
+}
+
+// ---- placement ----
+function openPlacement() {
+  if (!ui.s6 || ui.s6.realReview) return;
+  ui.place = { stage: 'intro' };
+  ui.err = null;
+  ui.view = 'placement';
+  render();
+}
+
+function logPlacement(payload) {
+  const ts = now();
+  watch(store.appendEvent({ id: uuidv7(ts), device, ts, type: 'placement_answer', payload }));
+}
+
+function startPartA() {
+  const p = ui.place;
+  p.a = createPartA({ items: ui.s6.items, decoys: ui.s6.decoys, playable: ui.s6.playable });
+  p.trial = p.a.next();
+  if (!p.trial) { p.stage = 'intro'; ui.err = 'No word audio yet: placement needs HSK 1-4 clips.'; render(); return; }
+  p.stage = 'A';
+  render();
+  playTimed(p.trial.clip);
+}
+
+function onPartA(i) {
+  const p = ui.place;
+  logPlacement(p.a.answer(i, sinceClip()));
+  p.trial = p.a.next();
+  if (p.trial) {
+    render();
+    playTimed(p.trial.clip);
+  } else {
+    p.result = p.a.result();
+    p.stage = 'Bintro';
+    render();
+  }
+}
+
+function startPartB() {
+  const p = ui.place;
+  p.block = createToneBlock({ words: ui.s6.audible, plan: buildPartB(ui.s6.audible), now, device, context: 'placement' });
+  p.trial = p.block.next();
+  unsaved = 0;
+  p.stage = p.trial ? 'B' : 'Cintro';
+  render();
+  if (p.trial) playTimed(p.trial.clip);
+}
+
+// the baseline is a measurement: no feedback, straight to the next clip
+function onPartB(i) {
+  const p = ui.place;
+  p.block.answer(i, sinceClip());
+  countTrial();
+  p.trial = p.block.next();
+  if (p.trial) {
+    render();
+    playTimed(p.trial.clip);
+  } else {
+    flushTrials();
+    p.stage = 'Cintro';
+    render();
+  }
+}
+
+function startPartC() {
+  const p = ui.place;
+  p.c = buildPartC(ui.s6.items);
+  p.ci = 0;
+  p.cRight = [];
+  p.cAt = performance.now();
+  if (!p.c.length) { finishPlacement(null); return; }
+  p.stage = 'C';
+  render();
+}
+
+function onPartC(i) {
+  const p = ui.place;
+  const t = p.c[p.ci];
+  const correct = i === t.answer;
+  logPlacement({ part: 'C', item_id: t.id, band: t.band, choice: i === null ? null : t.options[i], correct, rt_ms: Math.round(performance.now() - p.cAt) });
+  p.cRight.push({ band: t.band, correct });
+  p.ci++;
+  p.cAt = performance.now();
+  if (p.ci < p.c.length) { render(); return; }
+  const byBand = [1, 2, 3, 4].map((b) => p.cRight.filter((x) => x.band === b && x.correct).length);
+  finishPlacement({ n: p.cRight.length, correct: p.cRight.filter((x) => x.correct).length, by_band: byBand });
+}
+
+async function finishPlacement(reading) {
+  const p = ui.place;
+  p.stage = 'saving';
+  render();
+  try {
+    await Promise.allSettled([...pending]);
+    if ((await store.allReviews()).some((r) => !r.synthetic)) throw new Error('Reviews exist already: placement was not saved.');
+    p.result.reading = reading;
+    const out = seedFromPlacement(p.result, ui.s6.items, now(), { device, appVer: APP_VER, have: ui.s6.have });
+    await store.commitBatch(out);
+    await updateTagStats();
+    p.out = out;
+    p.stage = 'result';
+    syncSoon({ pull: false });
+  } catch (e) {
+    ui.err = 'Placement was NOT saved: ' + String((e && e.message) || e);
+    p.stage = 'failed';
+  }
+  render();
+}
+
+function meaningOptions(options, onPick) {
+  const box = el('div', 'options');
+  options.forEach((g, i) => box.appendChild(btn(g, 'big opt', () => onPick(i))));
+  box.appendChild(btn('Don\u2019t know', 'big opt muted', () => onPick(null)));
+  return box;
+}
+
+function viewPlacement() {
+  const f = document.createDocumentFragment();
+  const p = ui.place;
+  const stage = (title, text, ...buttons) => {
+    f.appendChild(el('h1', null, title));
+    if (text) f.appendChild(el('p', null, text));
+    const s = el('div', 'stack');
+    for (const b of buttons) s.appendChild(b);
+    f.appendChild(s);
+  };
+  if (p.stage === 'intro') {
+    stage('Placement', 'About 10 minutes, with sound. Part A: hear a word and pick its meaning. Part B: hear tones. Part C (optional): read characters.',
+      btn('Start', 'primary big', startPartA), btn('Back', 'big', goHome));
+  } else if (p.stage === 'A') {
+    f.appendChild(el('div', 'muted', `Part A \u00b7 word ${p.trial.n}`));
+    f.appendChild(el('div', 'listen', '\u266a'));
+    f.appendChild(btn('Replay', null, () => playClip(p.trial.clip)));
+    f.appendChild(meaningOptions(p.trial.options, onPartA));
+  } else if (p.stage === 'Bintro') {
+    stage('Part B: tones', '40 short sounds. Pick what you heard.', btn('Start tones', 'primary big', startPartB));
+  } else if (p.stage === 'B') {
+    f.appendChild(el('div', 'muted', `Part B \u00b7 ${p.trial.n}`));
+    f.appendChild(el('div', 'listen', '\u266a'));
+    f.appendChild(btn('Replay', null, () => playClip(p.trial.clip)));
+    f.appendChild(trialOptions(p.trial, null, onPartB));
+  } else if (p.stage === 'Cintro') {
+    stage('Part C: reading (optional)', '20 words in characters. Pick the meaning.',
+      btn('Start reading', 'primary big', startPartC), btn('Skip', 'big', () => finishPlacement(null)));
+  } else if (p.stage === 'C') {
+    const t = p.c[p.ci];
+    f.appendChild(el('div', 'muted', `Part C \u00b7 ${p.ci + 1} of ${p.c.length}`));
+    f.appendChild(el('p', 'hanzi listen', t.hanzi));
+    f.appendChild(meaningOptions(t.options, onPartC));
+  } else if (p.stage === 'saving') {
+    f.appendChild(el('p', 'muted', 'Saving...'));
+  } else if (p.stage === 'result') {
+    const [lo, hi] = p.result.range;
+    stage('Placement done', `You know about ${lo}-${hi} of the top HSK words by ear.`, btn('Home', 'primary big', goHome));
+    f.appendChild(el('div', 'muted', `${p.out.seeded} words start as known \u00b7 ${p.out.probable} to check quickly`));
+  } else {
+    stage('Placement', null, btn('Home', 'primary big', goHome));
+  }
+  return f;
+}
+
+// ---- listening probe and transfer check (S11): rating only, one event at the end, never a card ----
+const CHECK_TITLE = { probe: 'Listening probe', transfer: 'Transfer check' };
+
+function startCheck(offer) {
+  if (offer.day !== dayKey(now())) { // a button left over from yesterday
+    checkDay();
+    render();
+    return;
+  }
+  ui.check = { offer, answers: [], revealed: false, done: false };
+  ui.err = null;
+  ui.msg = null;
+  ui.view = 'check';
+  render();
+  playClip(offer.list[0].clip); // inside the tap
+}
+
+async function skipCheck(kind) {
+  const offer = ui.offers[kind];
+  ui.offers[kind] = null;
+  render();
+  try { await store.setMeta(`${kind}_skipped`, offer.day); } catch (e) { fail(e); }
+}
+
+function finishCheck() {
+  const c = ui.check;
+  if (c.done) return;
+  c.done = true;
+  player.stop();
+  if (c.answers.length) {
+    const ts = now();
+    watch(store.appendEvent(checkEvent(c.offer, c.answers, { id: uuidv7(ts), device, ts })));
+    ui.offers[c.offer.kind] = null;
+    syncSoon({ pull: false });
+  }
+  render();
+}
+
+function onCheckRate(knew) {
+  const c = ui.check;
+  c.answers.push(knew);
+  c.revealed = false;
+  const next = c.offer.list[c.answers.length];
+  if (!next) { finishCheck(); return; }
+  render();
+  playClip(next.clip);
+}
+
+function viewCheck() {
+  const f = document.createDocumentFragment();
+  const c = ui.check;
+  const title = CHECK_TITLE[c.offer.kind];
+  if (c.done) {
+    f.appendChild(el('h1', null, `${title} done`));
+    f.appendChild(el('div', 'big-stat', `${c.answers.filter(Boolean).length} of ${c.answers.length} known`));
+    const sticky = failBanner();
+    if (sticky) f.appendChild(sticky);
+    f.appendChild(btn('Home', 'primary big', goHome));
+    return f;
+  }
+  const x = c.offer.list[c.answers.length];
+  f.appendChild(el('div', 'muted', `${title} \u00b7 ${c.answers.length + 1} of ${c.offer.list.length}`));
+  f.appendChild(el('div', 'listen', '\u266a'));
+  f.appendChild(btn('Replay', null, () => playClip(x.clip)));
+  if (!c.revealed) {
+    f.appendChild(btn('Show answer', 'primary big', () => { c.revealed = true; render(); }));
+  } else {
+    if (x.sentence) f.appendChild(sentenceView(x.sentence));
+    f.appendChild(wordDetails(x.item));
+    const row = el('div', 'row');
+    row.appendChild(btn('Knew it', 'primary big', () => onCheckRate(true)));
+    row.appendChild(btn('Didn\u2019t know', 'big', () => onCheckRate(false)));
+    f.appendChild(row);
+  }
+  f.appendChild(btn('Stop', 'small', finishCheck));
+  return f;
+}
+
+// ---- pasted summaries (S8) ----
+async function openPaste() {
+  try {
+    ui.paste = { stage: 'edit', text: '', hits: [], saved: null, top: topMistakes(await store.eventsByType('intake'), now()) };
+  } catch (e) {
+    fail(e);
+    return;
+  }
+  ui.view = 'paste';
+  ui.err = null;
+  render();
+}
+
+function onPasteSave() {
+  const p = ui.paste;
+  if (!p.text.trim()) return;
+  p.hits = privacyHits(p.text, lexiconOf(ui.s6 ? ui.s6.items : [])); // design 12.2.1: the warning comes before anything is stored
+  if (p.hits.length) {
+    p.stage = 'warn';
+    render();
+  } else storePaste(false);
+}
+
+async function storePaste(savedAnyway, again = false) {
+  const p = ui.paste;
+  if (p.stage === 'saving') return;
+  p.stage = 'saving';
+  render();
+  try {
+    p.dup = again ? null : await findDuplicate(store, p.text);
+    if (p.dup) {
+      p.anyway = savedAnyway;
+      p.stage = 'dup';
+    } else {
+      p.saved = await savePaste(store, { text: p.text, device, savedAnyway, now });
+      p.text = '';
+      p.top = topMistakes(await store.eventsByType('intake'), now());
+      p.stage = 'saved';
+      syncSoon({ pull: false });
+    }
+  } catch (e) {
+    ui.err = 'Paste was NOT saved: ' + String((e && e.message) || e);
+    p.stage = 'edit';
+  }
+  render();
+}
+
+function textList(title, lines) {
+  const box = el('div', 'word');
+  box.appendChild(el('h2', null, title));
+  for (const t of lines) box.appendChild(el('p', null, t));
+  return box;
+}
+
+const mistakeText = (m) => `${m.wrong ? m.wrong + ' \u2192 ' : ''}${m.right}`;
+
+function viewPaste() {
+  const f = document.createDocumentFragment();
+  const p = ui.paste;
+  f.appendChild(el('h1', null, 'Paste'));
+  if (p.stage === 'edit') {
+    const area = el('textarea');
+    area.rows = 12;
+    area.value = p.text;
+    area.placeholder = 'Paste the tutor summary';
+    area.addEventListener('input', () => { p.text = area.value; });
+    f.appendChild(area);
+    f.appendChild(btn('Save', 'primary big', onPasteSave));
+  } else if (p.stage === 'warn') {
+    f.appendChild(el('div', 'note', 'This text may hold names, numbers or work or health words.'));
+    f.appendChild(textList('Found', p.hits.map((h) => `${h.kind}: ${h.text}`)));
+    const row = el('div', 'row');
+    row.appendChild(btn('Edit', 'primary big', () => { p.stage = 'edit'; render(); }));
+    row.appendChild(btn('Save anyway', 'big', () => storePaste(true)));
+    f.appendChild(row);
+  } else if (p.stage === 'saving') {
+    f.appendChild(el('p', 'muted', 'Saving...'));
+  } else if (p.stage === 'dup') {
+    f.appendChild(el('div', 'note', `Already pasted on ${p.dup.day}`));
+    const row = el('div', 'row');
+    row.appendChild(btn('Edit', 'primary big', () => { p.stage = 'edit'; render(); }));
+    row.appendChild(btn('Save anyway', 'big', () => storePaste(p.anyway, true)));
+    f.appendChild(row);
+  } else {
+    const s = p.saved;
+    const parsed = s.event.payload.parsed;
+    f.appendChild(el('div', 'note', 'Saved.'));
+    if (s.ready.length) f.appendChild(textList('First in your next session', s.ready.map((w) => w.hanzi)));
+    if (s.studying.length) f.appendChild(textList('Already studying', s.studying));
+    if (s.waiting.length) f.appendChild(textList('Waiting for audio', s.waiting));
+    const lists = correctionLists(parsed.mistakes);
+    if (lists.cards.length) f.appendChild(textList('Correction cards after the next laptop pass', lists.cards));
+    if (lists.none.length) f.appendChild(textList('Other mistakes noted', lists.none));
+    if (!parsed.block) {
+      f.appendChild(el('p', 'muted', 'No ###SRS block: mistakes are read on the laptop.'));
+      if (s.quick.length) f.appendChild(textList('Words found', s.quick.map((w) => `${w.hanzi} ${w.pinyin} ${w.gloss}`)));
+    }
+    if (parsed.errors.length) f.appendChild(textList('Lines not read', parsed.errors));
+  }
+  if (p.top.length) f.appendChild(textList('For Gemini today', p.top.map(mistakeText)));
+  if (p.stage !== 'saving') f.appendChild(btn('Home', 'big', goHome));
+  return f;
+}
+
+async function openPastes() {
+  try {
+    ui.pastes = { list: await listPastes(store), open: null, confirm: false, tombstone: false, busy: false };
+  } catch (e) {
+    fail(e);
+    return;
+  }
+  ui.view = 'pastes';
+  ui.err = null;
+  render();
+}
+
+async function onPurge() {
+  const s = ui.pastes;
+  if (s.busy) return;
+  s.busy = true;
+  try {
+    const { clips } = await purgePaste(store, s.open.id, { tombstone: s.tombstone, device, now });
+    if (audio) audio.drop(clips);
+    syncSoon({ pull: false });
+    await openPastes();
+  } catch (e) {
+    s.busy = false;
+    fail(e);
+  }
+}
+
+function viewPastes() {
+  const f = document.createDocumentFragment();
+  const s = ui.pastes;
+  const stack = el('div', 'stack');
+  const show = (open, confirming) => () => { s.open = open; s.confirm = confirming; s.tombstone = false; render(); };
+  f.appendChild(el('h1', null, 'Pasted texts'));
+  if (!s.open) {
+    if (!s.list.length) f.appendChild(el('p', 'muted', 'Nothing pasted.'));
+    for (const x of s.list) stack.appendChild(btn(`${x.day} \u00b7 ${x.first}`, 'big', show(x, false)));
+    stack.appendChild(btn('Back', 'big', openSettings));
+  } else if (!s.confirm) {
+    f.appendChild(el('div', 'muted', s.open.day));
+    f.appendChild(el('div', 'word pasted', s.open.text));
+    stack.appendChild(btn('Purge', 'danger', show(s.open, true)));
+    stack.appendChild(btn('Back', 'big', show(null, false)));
+  } else {
+    f.appendChild(el('div', 'word pasted', s.open.first));
+    f.appendChild(el('p', null, 'Purge removes this text from the phone now, and from the laptop and its backups at the '
+      + 'next laptop pass. GitHub history keeps the encrypted file until you run purge_now.cmd on the laptop. '
+      + 'This cannot be undone. ' + PURGE_NOTE));
+    const box = el('input');
+    box.type = 'checkbox';
+    box.checked = s.tombstone;
+    box.addEventListener('change', () => { s.tombstone = box.checked; });
+    f.appendChild(field('Also remove cards made from it', box));
+    stack.appendChild(btn('Purge this text', 'danger', onPurge));
+    stack.appendChild(btn('Cancel', 'big', show(s.open, false)));
+  }
+  f.appendChild(stack);
+  return f;
+}
+
+// ---- stats (S9: weak tags) ----
+async function openStats() {
+  try {
+    ui.stats = await store.allTagStats();
+    const byItem = new Map();
+    for (const c of await store.allCards()) {
+      if (!byItem.has(c.item_id)) byItem.set(c.item_id, []);
+      byItem.get(c.item_id).push(c);
+    }
+    ui.mature = [...byItem.values()].filter(mature).length;
+    const [items, cards, reviews, events, head, health, weekly] = await Promise.all([
+      store.allItems(), store.allCards(), store.allReviews(), store.allEvents(), store.getMeta('coach'),
+      store.getMeta('coach_health'), store.getMeta('weekly'),
+    ]);
+    const coach = head || health ? { ...head, ...health } : null;
+    ui.dash = computeDashboard({ now: now(), settings, items, cards, reviews, events, coach });
+    ui.weekly = weekly;
+  } catch (e) {
+    fail(e);
+    return;
+  }
+  ui.view = 'stats';
+  ui.err = null;
+  render();
+}
+
+const pct = (x) => (x.rate === null ? '\u2013' : `${Math.round(x.rate * 100)}% (${x.n})`);
+
+function panel(title, ...children) {
+  const box = el('div', 'word');
+  box.appendChild(el('h2', null, title));
+  for (const c of children) box.appendChild(c);
+  return box;
+}
+
+// label, a bar (a <progress>: CSP allows no inline style) and the number
+function barLine(label, value, max, text) {
+  const line = el('div', 'barline');
+  line.appendChild(el('span', null, label));
+  const bar = el('progress');
+  bar.max = max > 0 ? max : 1;
+  bar.value = value || 0;
+  line.appendChild(bar);
+  line.appendChild(el('span', 'muted', text));
+  return line;
+}
+
+function textLine(label, text) {
+  const line = el('div', 'field');
+  line.appendChild(el('span', null, label));
+  line.appendChild(el('span', 'muted', text));
+  return line;
+}
+
+const shortDay = (d) => d.slice(5);
+
+function dashboardPanels(d) {
+  const out = [];
+  const plan = planLines(ui.weekly);
+  out.push(panel('Weekly plan', ...(plan.length ? plan : ['no plan yet']).map((t) => el('p', 'pasted', t))));
+  out.push(panel('True retention (7 d / 28 d)', ...Object.entries(d.retention)
+    .map(([type, w]) => textLine(type, `${pct(w.d7)} / ${pct(w.d28)}`))));
+  const top = Math.max(d.budget_min, ...d.minutes.map((m) => m.minutes));
+  out.push(panel(`Minutes a day (budget ${d.budget_min})`,
+    ...d.minutes.map((m) => barLine(shortDay(m.day), m.minutes, top,
+      `${Math.round(m.minutes)}${m.minutes > d.budget_min ? ' over' : ''}${m.carried ? ` \u00b7 ${m.carried} late` : ''}`)),
+    textLine('Days with late reviews', String(d.backlog_days)),
+    textLine('Overdue now', String(d.overdue_now))));
+  out.push(panel('Words', textLine(`Listening stability 21 d or more`, String(d.words_s21))));
+  out.push(panel(`Leeches (${d.leeches.length})`, ...d.leeches
+    .map((x) => textLine(`${x.hanzi || x.item_id} ${x.card_id.split('#')[1]}`, x.v2 === 'none' ? 'waiting for rebuild' : `@v2 ${x.v2}`))));
+  const worst = Math.max(5, ...d.weak_trend.map((x) => x.weak || 0));
+  out.push(panel('Weak tags per day', ...d.weak_trend.filter((x) => x.weak !== null)
+    .map((x) => barLine(shortDay(x.day), x.weak, worst, String(x.weak)))));
+  out.push(panel('Tone pairs by voice (28 d)', ...(d.tone_pairs.length
+    ? d.tone_pairs.map((r) => barLine(`${r.pair} ${r.voice.replace(/^zh-CN-|Neural$/g, '')}`, r.pass, r.n, pct(r)))
+    : [el('p', 'muted', 'No tone trials yet.')])));
+  out.push(panel('L4 pass rate (28 d)', textLine('L4', pct(d.l4))));
+  const c = d.coach;
+  const or = (v) => (v === null || v === undefined ? 'no data' : String(v));
+  out.push(panel('Coach', ...(c ? [
+    textLine('Last run', c.last_run ? agoText(c.last_run) : 'no data'),
+    textLine('State', c.paused ? `paused: ${c.paused}` : c.ok === false ? 'failed' : c.ok ? 'ok' : 'no data'),
+    textLine('Runway days', or(c.runway_days)),
+    textLine('Rejecting a lot', c.rejecting ? 'yes' : 'no'),
+    textLine('Rejection rate (7 d)', c.rejection_rate === null ? 'no data' : `${Math.round(c.rejection_rate * 100)}%`),
+    textLine('Calls (7 d)', or(c.calls)),
+    textLine('Cost (USD, 7 d)', or(c.cost_usd)),
+    textLine('Flags seen by laptop (7 d)', or(c.flags)),
+    textLine('Route', or(c.route)),
+  ] : [el('p', 'muted', 'no data')]), textLine('Sentences flagged (28 d)', String(d.flags_28d))));
+  const results = (title, rows, label) => panel(title, ...(rows.length
+    ? rows.slice(-8).reverse().map((r) => textLine(label(r), `${r.known} of ${r.n}`))
+    : [el('p', 'muted', 'No results yet.')]));
+  out.push(results('Sunday probe', d.probes, (r) => `${r.day} \u00b7 HSK ${r.band}`));
+  out.push(results('Transfer check', d.transfers, (r) => r.day));
+  out.push(panel('HSK mocks', ...(d.hsk_mocks.length
+    ? d.hsk_mocks.slice().reverse().map((m) => textLine(`${m.date} \u00b7 HSK ${m.level}`,
+      `L ${m.listening} \u00b7 R ${m.reading} \u00b7 total ${m.total}`))
+    : [el('p', 'muted', 'None logged (Settings).')])));
+  return out;
+}
+
+function viewStats() {
+  const f = document.createDocumentFragment();
+  f.appendChild(el('h1', null, 'Stats'));
+  if (ui.dash) for (const p of dashboardPanels(ui.dash)) f.appendChild(p);
+  const list = ui.stats || [];
+  f.appendChild(el('div', 'muted', `mature: ${ui.mature || 0}`));
+  if (!list.length) f.appendChild(el('p', 'muted', 'No tag evidence yet.'));
+  for (const [title, status] of [['Weak', 'weak'], ['Emerging', 'emerging'], ['OK', null]]) {
+    const rows = list.filter((r) => r.status === status).sort((a, b) => b.score - a.score);
+    if (!rows.length) continue;
+    const box = el('div', 'word');
+    box.appendChild(el('h2', null, title));
+    for (const r of rows) {
+      const line = el('div', 'field');
+      line.appendChild(el('span', null, r.tag));
+      line.appendChild(el('span', 'muted', `${r.score.toFixed(2)} (n ${r.n_raw})`));
+      box.appendChild(line);
+    }
+    f.appendChild(box);
+  }
+  f.appendChild(btn('Home', 'primary big', goHome));
+  return f;
+}
+
+// ---- views ----
+function header() {
+  const f = el('div', 'badges');
+  if (ui.seed === 'dev') f.appendChild(el('span', 'badge', 'DEV DATA'));
+  if (clock.label) f.appendChild(el('span', 'badge', 'CLOCK ' + clock.label + ' \u00b7 ' + dayKey(now())));
+  return f;
+}
+
+function viewHome() {
+  const f = document.createDocumentFragment();
+  f.appendChild(el('h1', null, 'Mandarin SRS'));
+  f.appendChild(header());
+  const h = ui.home;
+  if (h) {
+    const checks = session.plan().lanes.probable; // probable checks on offer today
+    f.appendChild(el('div', 'status', `Due ${h.due} (~${Math.round(h.dueMinutes)} min) \u00b7 New ${h.newToday}${checks ? ` \u00b7 Check ${checks}` : ''} \u00b7 Unsynced ${h.unsynced}`));
+    if (h.backlog) f.appendChild(el('div', 'note', 'Backlog mode: only due cards today, no new items.'));
+  }
+  if (ui.sync) f.appendChild(syncBlock(ui.sync));
+  for (const text of coachBanners(ui.sync && ui.sync.coach)) f.appendChild(el('div', 'note', text));
+  const sticky = failBanner();
+  if (sticky) f.appendChild(sticky);
+  const w = session && session.current();
+  if (w && w.mode === 'wait') f.appendChild(el('div', 'note', waitText(w)));
+  if (ui.msg) f.appendChild(el('div', 'note', ui.msg));
+  const row = el('div', 'stack');
+  const start = btn('Start', 'primary big', onStart);
+  if (!h) start.disabled = true;
+  row.appendChild(start);
+  if (ui.s6 && !ui.s6.placed && !ui.s6.realReview) row.appendChild(btn('Placement \u00b7 10 min', 'big', openPlacement));
+  const tone = btn(toneLabel(), 'big', startTone);
+  if (!ui.s6 || !ui.s6.toneReady) tone.disabled = true;
+  row.appendChild(tone);
+  for (const [kind, label] of [['probe', 'Listening probe'], ['transfer', 'Transfer check']]) {
+    const offer = ui.offers[kind];
+    if (!offer) continue;
+    const line = el('div', 'row');
+    line.appendChild(btn(`${label} (${offer.list.length})`, 'big', () => startCheck(offer)));
+    line.appendChild(btn('Skip', 'big skip', () => skipCheck(kind)));
+    row.appendChild(line);
+  }
+  row.appendChild(btn('Paste', 'big', openPaste));
+  row.appendChild(btn('Stats', 'big', openStats));
+  row.appendChild(btn('Settings', 'big', openSettings));
+  f.appendChild(row);
+  const gemini = ui.s6 && ui.s6.gemini;
+  if (gemini) {
+    const box = el('div', 'word');
+    box.appendChild(el('p', 'pasted', gemini));
+    box.appendChild(btn('Copy', 'big', () => onCopy(gemini)));
+    f.appendChild(box);
+  }
+  return f;
+}
+
+// clipboard: plain text only, inside the user's tap
+function onCopy(text) {
+  const done = (msg) => { ui.msg = msg; render(); };
+  if (!navigator.clipboard) { done('Copy is not available here.'); return; }
+  navigator.clipboard.writeText(text).then(() => done('Copied.'), () => done('Copy failed.'));
+}
+
+function agoText(ts) {
+  const min = Math.max(0, Math.floor((now() - ts) / 60000));
+  if (min < 1) return 'just now';
+  if (min < 60) return `${min} min ago`;
+  if (min < 48 * 60) return `${Math.floor(min / 60)} h ago`;
+  return `${Math.floor(min / 1440)} d ago`;
+}
+
+// messages that already start with "Sync" are shown as they are
+const problemText = (e) => (e.startsWith('Sync ') ? e : 'Sync problem: ' + e);
+
+function syncBlock(s) {
+  const box = el('div');
+  if (s.configured) box.appendChild(el('div', 'muted', s.lastSync ? 'Synced ' + agoText(s.lastSync) : 'Not synced yet'));
+  if (s.paused === 'auth') box.appendChild(el('div', 'note', 'Sync paused: token expired or revoked. Reviews are safe. Paste a new token in Settings.'));
+  if (s.error) box.appendChild(el('div', 'note', problemText(s.error)));
+  if (s.unsyncedOld) {
+    const n = el('div', 'note', `${s.unsynced} review${s.unsynced === 1 ? '' : 's'} not uploaded, some for over 24 h. `);
+    n.appendChild(btn('Export all', null, onExport));
+    box.appendChild(n);
+  }
+  if (s.laptopStale) box.appendChild(el('div', 'note', 'Laptop last seen more than 36 h ago.'));
+  return box;
+}
+
+// ---- HSK mock log (S11) ----
+function mockSection() {
+  const box = el('div');
+  box.appendChild(el('h2', null, 'Log HSK mock'));
+  const input = (type, value = '') => {
+    const i = el('input');
+    i.type = type;
+    i.value = value;
+    if (type === 'number') i.min = '0';
+    return i;
+  };
+  const level = el('select');
+  for (let n = 1; n <= 6; n++) {
+    const o = el('option', null, String(n));
+    o.value = String(n);
+    level.appendChild(o);
+  }
+  const f = { level, listening: input('number'), reading: input('number'), total: input('number'), date: input('date', dayKey(now())) };
+  for (const [label, node] of [['Level', f.level], ['Listening', f.listening], ['Reading', f.reading],
+    ['Total (blank: sum)', f.total], ['Date', f.date]]) box.appendChild(field(label, node));
+  const msg = el('div', 'muted');
+  box.appendChild(btn('Log mock', 'big', async () => {
+    const payload = mockPayload(Object.fromEntries(Object.entries(f).map(([k, v]) => [k, v.value])));
+    if (!payload) { msg.textContent = 'Enter level, listening, reading and date.'; return; }
+    const ts = now();
+    try {
+      await store.appendEvent({ id: uuidv7(ts), device, ts, type: 'hsk_mock', payload });
+    } catch (e) {
+      fail(e);
+      return;
+    }
+    for (const k of ['listening', 'reading', 'total']) f[k].value = '';
+    msg.textContent = 'Logged.';
+    syncSoon({ pull: false });
+  }));
+  box.appendChild(msg);
+  return box;
+}
+
+// ---- sync actions ----
+function setSyncMsg(text) {
+  ui.syncMsg = text;
+  const e = document.getElementById('syncmsg');
+  if (e) e.textContent = text;
+}
+
+async function openSettings() {
+  try {
+    const ks = await loadKeystore(store);
+    ui.saved = { repo: ks.repo, pat: !!ks.pat, key: !!ks.key }; // never the PAT itself
+    ui.storage = await storageEstimate();
+  } catch (e) {
+    fail(e);
+    return;
+  }
+  ui.syncMsg = '';
+  ui.view = 'settings';
+  ui.err = null;
+  render();
+}
+
+const RESULT_TEXT = { offline: 'No connection; will retry.', auth: 'Token refused.' };
+function resultText(r) {
+  if (!r) return 'Sync failed.';
+  if (r.status === 'unconfigured') return 'Sync is not set up.';
+  if (r.error) return problemText(r.error);
+  if (r.drain && r.drain.stopped === 'auth') return 'Token refused.';
+  if (r.drain && r.drain.stopped === 'error') return drainErrorText(r.drain.http);
+  if (r.pull && r.pull.status !== 'ok' && r.pull.status !== 'not_modified') {
+    return r.pull.error ? problemText(r.pull.error) : (RESULT_TEXT[r.pull.status] || 'Nothing published by the laptop yet.');
+  }
+  return r.drain && r.drain.remaining ? `${r.drain.remaining} upload(s) still waiting.` : 'Synced.';
+}
+
+async function onSyncNow() {
+  setSyncMsg('Syncing...');
+  setSyncMsg(resultText(await syncNow()));
+}
+
+const NAME_OK = /^(?!\.{1,2}$)[A-Za-z0-9_.-]+$/;
+
+async function onUnlock(f) {
+  const owner = f.owner.value.trim();
+  const repo = f.repo.value.trim();
+  const passphrase = f.pass.value;
+  try {
+    const old = await loadKeystore(store);
+    const pat = f.pat.value.trim() || old.pat;
+    if (!NAME_OK.test(owner) || !NAME_OK.test(repo) || !pat) { setSyncMsg('Enter owner, repo and token.'); return; }
+    if (!passphrase && !old.key) { setSyncMsg('Enter the passphrase.'); return; }
+    setSyncMsg('Checking...');
+    let key;
+    if (passphrase) {
+      const gh = createGitHub({ owner, repo, token: pat });
+      key = await unlock(passphrase, await gh.getJson('down/crypto.json'));
+    }
+    // another repo or another key: everything uploaded and pulled so far is forgotten and sent again
+    await syncer.exclusive(() => saveTarget(store, { key, owner, repo, pat }));
+    await store.setMeta('sync_paused', null);
+    await store.setMeta('sync_error', null);
+    if ((await store.allReviews()).length === 0) await store.setMeta('restore_pending', true); // empty phone: restore
+    f.pass.value = '';
+    f.pat.value = '';
+    f.pat.placeholder = 'saved';
+    ui.saved = { repo: { owner, repo }, pat: true, key: true };
+    await onSyncNow();
+  } catch (e) {
+    if (e instanceof BadPassphrase) setSyncMsg('Wrong passphrase.');
+    else if (e.kind === 'not_found') setSyncMsg('crypto.json not found: check owner and repo, or run srs.py init-crypto on the laptop.');
+    else setSyncMsg(String((e && e.message) || e));
+  }
+}
+
+async function onForget() {
+  if (!confirm('Forget the token, repo and key on this phone? Reviews stay.')) return;
+  try {
+    await forget(store);
+    for (const k of ['head_etag', 'sync_paused', 'sync_error', 'restore_pending', 'coach', 'coach_health']) await store.setMeta(k, null);
+    ui.sync = await syncStatus(store, now());
+    await openSettings();
+    setSyncMsg('Forgotten.');
+  } catch (e) {
+    fail(e);
+  }
+}
+
+async function onExport() {
+  try {
+    await Promise.allSettled([...pending]);
+    const json = await exportAll(store, { now, appVer: APP_VER });
+    const name = `srs-export-${new Date(now()).toISOString().replace(/[:.]/g, '-')}.json`;
+    const file = new File([json], name, { type: 'application/json' });
+    if (navigator.canShare && navigator.canShare({ files: [file] })) {
+      try {
+        await navigator.share({ files: [file] });
+        return;
+      } catch (e) {
+        if (e && e.name === 'AbortError') return; // he closed the share sheet
+      }
+    }
+    const a = el('a');
+    a.href = URL.createObjectURL(file);
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+  } catch (e) {
+    fail(e);
+  }
+}
+
+function syncSection() {
+  const box = el('div');
+  box.appendChild(el('h2', null, 'Sync'));
+  const saved = ui.saved || { repo: null, pat: false, key: false };
+  const input = (type, value, placeholder) => {
+    const i = el('input');
+    i.type = type;
+    i.value = value || '';
+    if (placeholder) i.placeholder = placeholder;
+    i.setAttribute('autocapitalize', 'none');
+    i.setAttribute('autocorrect', 'off');
+    i.setAttribute('autocomplete', 'off');
+    i.spellcheck = false;
+    return i;
+  };
+  const f = {
+    owner: input('text', saved.repo && saved.repo.owner),
+    repo: input('text', saved.repo && saved.repo.repo),
+    pat: input('password', '', saved.pat ? 'saved' : ''),
+    pass: input('password', '', saved.key ? 'unlocked' : ''),
+  };
+  box.appendChild(field('Repo owner', f.owner));
+  box.appendChild(field('Repo name', f.repo));
+  box.appendChild(field('Token', f.pat));
+  box.appendChild(field('Passphrase', f.pass));
+  const msg = el('div', 'muted', ui.syncMsg);
+  msg.id = 'syncmsg';
+  box.appendChild(msg);
+  const stack = el('div', 'stack');
+  stack.appendChild(btn('Unlock', 'big', () => onUnlock(f)));
+  stack.appendChild(btn('Sync now', 'big', onSyncNow));
+  stack.appendChild(btn('Forget', 'big', onForget));
+  stack.appendChild(btn('Export all', 'big', onExport));
+  box.appendChild(stack);
+  const est = ui.storage;
+  if (est && est.usage !== undefined) {
+    const mb = (n) => (n / 1e6).toFixed(n < 1e7 ? 1 : 0);
+    box.appendChild(el('div', 'muted', `Storage used: ${mb(est.usage)} MB of ${mb(est.quota || 0)} MB`));
+  }
+  return box;
+}
+
+function waitText(w) {
+  const min = Math.max(1, Math.ceil(w.nextDueInMs / 60000));
+  return `${w.count} card${w.count === 1 ? '' : 's'} back in ${min} min`;
+}
+
+function glossLine(item) {
+  return el('div', 'gloss', (item.gloss || []).slice(0, 3).join('; '));
+}
+
+function wordDetails(item) {
+  const box = el('div', 'word');
+  box.appendChild(el('p', 'hanzi', item.hanzi));
+  box.appendChild(pinyinView(item));
+  box.appendChild(glossLine(item));
+  // design 8.1: `same` gets no character drilling; `variant` shows the Japanese form small; `new` is flagged
+  if (item.kanji_class === 'variant' && item.ja_form) box.appendChild(el('div', 'muted small', 'Japanese: ' + item.ja_form));
+  const meta = el('div', 'meta');
+  if (item.kanji_class === 'new') meta.appendChild(el('span', 'chip warn', ['new character', (item.kanji_new || []).join(' ')].join(': ').replace(/: $/, '')));
+  for (const n of item.note_readings || []) meta.appendChild(el('span', 'chip', 'also: ' + n.marks + (n.gloss ? ' ' + n.gloss : '')));
+  if (meta.childNodes.length) box.appendChild(meta);
+  if ((item.measure_words || []).length) box.appendChild(el('div', 'muted', 'MW: ' + item.measure_words.map((m) => (m && typeof m === 'object') ? (m.hanzi || m.mw || m.s || JSON.stringify(m)) : m).join(' ')));
+  return box;
+}
+
+// S9: the contrast banner of a false friend, on first exposure only (session decides: cur.ffBanner)
+function ffBanner(cur) {
+  const x = cur.item.false_friend;
+  const box = el('div', 'ff');
+  const senses = [x.ja_sense && `Japanese: ${x.ja_sense}`, x.zh_sense && `Chinese: ${x.zh_sense}`].filter(Boolean).join(' / ');
+  box.appendChild(el('div', null, 'False friend: ' + (x.note || senses)));
+  box.appendChild(btn('Not a false friend', null, onFfReject));
+  return box;
+}
+
+function onFfReject() {
+  try { watch(session.ffReject().write); } catch (e) { fail(e); return; }
+  render();
+}
+
+function onJaUnknown() {
+  if (session.current().jaMarked) return;
+  try { watch(session.jaUnknown().write); } catch (e) { fail(e); return; }
+  render();
+}
+
+const youSaid = (s) => (s && s.wrong_text ? el('div', 'muted', 'You said: ' + s.wrong_text) : null);
+
+// Replay = what played on arrival; Slow and Other voice follow the sentence when there is one.
+function aidRow(cur) {
+  const c = cur.sclips;
+  const row = el('div', 'row');
+  const aid = (label, kind, id) => {
+    const b = btn(label, null, () => onAid(kind, id));
+    if (!id) b.disabled = true;
+    row.appendChild(b);
+  };
+  aid('Replay', 'replay', c.arrival);
+  if (cur.sentence && !isCorrection(cur.item)) aid('Word', 'word', c.word);
+  aid('Slow', 'slow', c.slow);
+  aid('Other voice', 'other', c.other);
+  return row;
+}
+
+function gradeRow(cur) {
+  const prev = cur.previews; // the labels computed at commit time, the very same numbers grade() applies (A1)
+  const grades = el('div', 'row');
+  [[1, 'Again'], [2, 'Hard'], [3, 'Good'], [4, 'Easy']].forEach(([r, name]) => {
+    const b = el('button', 'grade big' + (ui.pre === r ? ' pre' : ''));
+    b.type = 'button';
+    b.appendChild(el('span', null, name));
+    b.appendChild(el('span', 'lbl', prev && prev[r] ? prev[r].label : ''));
+    b.addEventListener('click', tap(() => onGrade(r)));
+    grades.appendChild(b);
+  });
+  return grades;
+}
+
+// a rebuilt leech on reveal (item.hint_en + item.rebuild, from the laptop): hint, contrast sentence, pair, Japanese note
+function rebuildNotes(item) {
+  const f = document.createDocumentFragment();
+  if (item.hint_en) f.appendChild(el('div', 'muted', 'Hint: ' + item.hint_en));
+  const r = item.rebuild || {};
+  if (r.contrast) {
+    f.appendChild(el('div', 'muted', 'Contrast'));
+    f.appendChild(sentenceView(r.contrast));
+  }
+  if (r.pair) f.appendChild(el('div', 'muted', `Compare: ${r.pair.hanzi} ${r.pair.py}`));
+  if (r.ja_note) f.appendChild(el('div', 'muted', r.ja_note));
+  return f;
+}
+
+// ---- ladder screens (design 7.5, S10) ----
+const clipUrl = (id) => (id ? audio.url(id) : null);
+const playClips = (ids) => player.playSequence(ids.map(clipUrl));
+
+function aidButton(label, kind, id) {
+  const b = btn(label, null, () => onAid(kind, id));
+  if (!id) b.disabled = true;
+  return b;
+}
+
+// commit / answer are synchronous, so the clip still starts inside the tap
+function revealWith(fn, clips) {
+  let r;
+  try { r = fn(); } catch (e) { fail(e); return; }
+  ui.pre = r.prehighlight;
+  ui.revealed = true;
+  render();
+  playClips(clips(session.current()));
+}
+
+const onL2Pick = (i) => revealWith(() => session.answer(i), (c) => [c.sclips.word, c.sentence && c.sentence.clip]);
+const onL3Answer = (x) => {
+  if (typeof x === 'string' && !x.trim()) return;
+  revealWith(() => session.answer(x), (c) => [c.sentence && c.sentence.clip]);
+};
+const onL3GiveUp = () => revealWith(() => session.commit('none'), (c) => [c.sentence && c.sentence.clip]);
+
+function onShowEnglish() {
+  try { session.aid('english'); } catch (e) { fail(e); return; }
+  render();
+}
+
+function resultLine(cur) {
+  if (cur.correct === null) return null;
+  return el('div', cur.correct ? 'note ok' : 'note', cur.correct ? 'Right' : 'Not that one');
+}
+
+function viewL2(cur) {
+  const f = document.createDocumentFragment();
+  const item = cur.item;
+  f.appendChild(el('div', 'muted', 'Recall the sound: say it, then pick'));
+  f.appendChild(glossLine(item));
+  if (cur.sentence && cur.sentence.en) f.appendChild(el('div', 'muted', cur.sentence.en));
+  const box = el('div', 'options');
+  cur.options.options.forEach((o, i) => {
+    let cls = 'big opt';
+    if (ui.revealed && i === cur.options.answer) cls += ' right';
+    else if (ui.revealed && i === cur.picked) cls += ' wrong';
+    const b = el('button', cls);
+    b.type = 'button';
+    b.appendChild(pinyinSpans(o.syl));
+    if (!ui.revealed) b.addEventListener('click', tap(() => onL2Pick(i)));
+    box.appendChild(b);
+  });
+  f.appendChild(box);
+  if (!ui.revealed) {
+    f.appendChild(btn('No idea', 'big', () => revealWith(() => session.commit('none'), (c) => [c.sclips.word])));
+    return f;
+  }
+  const line = resultLine(cur);
+  if (line) f.appendChild(line);
+  f.appendChild(wordDetails(item));
+  if (cur.sentence) f.appendChild(sentenceView(cur.sentence));
+  const rp = el('div', 'row');
+  rp.appendChild(btn('Replay', null, () => playClip(cur.sclips.word)));
+  if (cur.sentence) rp.appendChild(btn('Sentence', null, () => playClip(cur.sentence.clip)));
+  f.appendChild(rp);
+  f.appendChild(gradeRow(cur));
+  return f;
+}
+
+function typedBox() {
+  const box = el('div', 'stack');
+  const input = el('input', 'typed');
+  input.type = 'text';
+  input.value = ui.typed;
+  input.placeholder = 'pinyin with tone numbers: da3suan4';
+  input.setAttribute('autocapitalize', 'none');
+  input.setAttribute('autocorrect', 'off');
+  input.setAttribute('autocomplete', 'off');
+  input.spellcheck = false;
+  input.addEventListener('input', () => { ui.typed = input.value; });
+  input.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') onL3Answer(input.value); });
+  box.appendChild(input);
+  box.appendChild(btn('Check', 'primary big', () => onL3Answer(input.value)));
+  return box;
+}
+
+function viewL3(cur) {
+  const f = document.createDocumentFragment();
+  const c = cur.cloze;
+  const item = cur.item;
+  f.appendChild(el('div', 'muted', c.typed ? 'Fill the gap: type what is missing' : 'Fill the gap: pick by sound'));
+  if (!ui.revealed) {
+    if (!c.masked) f.appendChild(el('p', 'hanzi cloze', c.hidden));
+    f.appendChild(el('div', 'listen', '\u266a'));
+    if (cur.aids.english) f.appendChild(el('div', 'gloss', (cur.sentence && cur.sentence.en) || ''));
+    const row = el('div', 'row');
+    row.appendChild(aidButton('Replay', 'replay', cur.sclips.arrival));
+    row.appendChild(aidButton('Slow', 'slow', cur.sclips.slow));
+    row.appendChild(aidButton('Other voice', 'other', cur.sclips.other));
+    f.appendChild(row);
+    if (!cur.aids.english) f.appendChild(btn('Show English', null, onShowEnglish));
+    if (c.typed) f.appendChild(typedBox());
+    else {
+      const box = el('div', 'options');
+      c.options.forEach((o, i) => box.appendChild(btn(o.py, 'big opt', () => onL3Answer(i))));
+      f.appendChild(box);
+    }
+    f.appendChild(btn('No idea', 'big', onL3GiveUp));
+    return f;
+  }
+  const line = resultLine(cur);
+  if (line) f.appendChild(line);
+  f.appendChild(el('div', 'gloss', `${c.target}  ${c.syl.map((x) => x.s).join(' ')}`));
+  if (cur.sentence) f.appendChild(sentenceView(cur.sentence));
+  const said = youSaid(cur.sentence);
+  if (said) f.appendChild(said);
+  if (item.kind === 'word') f.appendChild(wordDetails(item));
+  const rp = el('div', 'row');
+  if (cur.sentence) {
+    rp.appendChild(btn('Replay', null, () => playClip(cur.sentence.clip)));
+    rp.appendChild(btn('Flag', null, onFlag));
+  } else rp.appendChild(el('span', 'muted', 'Sentence flagged.'));
+  f.appendChild(rp);
+  f.appendChild(gradeRow(cur));
+  return f;
+}
+
+function viewL4(cur) {
+  const f = document.createDocumentFragment();
+  const item = cur.item;
+  const p = cur.production;
+  f.appendChild(el('div', 'muted', 'Use it: say your answer aloud'));
+  f.appendChild(el('p', 'hanzi', item.hanzi));
+  f.appendChild(el('p', 'gloss', p.prompt));
+  const clips = p.models.map((m) => m.clip);
+  if (!ui.revealed) {
+    f.appendChild(btn('Show examples', 'primary big', () => revealWith(() => session.commit('show'), () => clips)));
+    return f;
+  }
+  for (const m of p.models) {
+    const box = el('div', 'word');
+    box.appendChild(el('p', 'gloss', m.zh));
+    if (m.clip) box.appendChild(btn('Play', null, () => playClip(m.clip)));
+    f.appendChild(box);
+  }
+  f.appendChild(pinyinView(item));
+  f.appendChild(gradeRow(cur));
+  return f;
+}
+
+function viewR(cur) {
+  const f = document.createDocumentFragment();
+  const item = cur.item;
+  f.appendChild(el('div', 'muted', 'Read it: meaning and sound'));
+  if (!ui.revealed) {
+    f.appendChild(el('p', 'hanzi listen', item.hanzi));
+    f.appendChild(btn('Show', 'primary big', () => revealWith(() => session.commit('show'), (c) => [c.sclips.word])));
+    return f;
+  }
+  f.appendChild(wordDetails(item));
+  const rp = el('div', 'row');
+  rp.appendChild(btn('Replay', null, () => playClip(cur.sclips.word)));
+  f.appendChild(rp);
+  f.appendChild(gradeRow(cur));
+  return f;
+}
+
+const LADDER_VIEWS = { L2: viewL2, L3: viewL3, L4: viewL4, R: viewR };
+
+function viewCard() {
+  const f = document.createDocumentFragment();
+  const cur = session.current();
+  if (cur.mode === 'done' || cur.mode === 'wait') {
+    ui.summary = session.summary();
+    ui.view = 'done';
+    return viewDone();
+  }
+  const item = cur.item;
+  const fix = isCorrection(item); // S8: the card is its sentence; there is no word to show
+  if (LADDER_VIEWS[cur.mode]) {
+    const view = LADDER_VIEWS[cur.mode](cur);
+    if (ui.revealed) view.appendChild(rebuildNotes(item));
+    return view;
+  }
+  if (cur.mode === 'L0') {
+    f.appendChild(el('div', 'muted', fix ? 'Your correction' : 'New word'));
+    if (!fix) f.appendChild(wordDetails(item));
+    if (cur.ffBanner) f.appendChild(ffBanner(cur));
+    if (cur.sentence) f.appendChild(sentenceView(cur.sentence));
+    const said = youSaid(cur.sentence);
+    if (said) f.appendChild(said);
+    const clips = item.clips || {};
+    const row = el('div', 'row');
+    row.appendChild(btn('Replay', null, () => playArrival(cur)));
+    row.appendChild(btn('Slow', null, () => playClip(fix ? cur.sclips.slow : clips.v1_slow)));
+    f.appendChild(row);
+    if (!fix && !clips.v1) f.appendChild(el('div', 'muted', 'No audio for this word.'));
+    f.appendChild(btn('Got it', 'primary big', onIntroduce));
+    return f;
+  }
+  if (cur.lane === 'probable') f.appendChild(el('div', 'note', 'Easy if instant'));
+  if (!ui.revealed) {
+    f.appendChild(el('div', 'listen', '\u266a'));
+    f.appendChild(aidRow(cur));
+    const row = el('div', 'row');
+    row.appendChild(btn('Got it', 'primary big', () => onCommit('got')));
+    row.appendChild(btn('Unsure', 'big', () => onCommit('unsure')));
+    row.appendChild(btn('No idea', 'big', () => onCommit('none')));
+    f.appendChild(row);
+    return f;
+  }
+  if (cur.sentence) f.appendChild(sentenceView(cur.sentence));
+  const said = youSaid(cur.sentence);
+  if (said) f.appendChild(said);
+  if (!fix) f.appendChild(wordDetails(item));
+  f.appendChild(rebuildNotes(item));
+  if (cur.ffBanner) f.appendChild(ffBanner(cur));
+  if (!fix) {
+    const ja = btn(cur.jaMarked ? 'Noted: character not recognized' : 'Didn\u2019t recognize a character', null, onJaUnknown);
+    ja.disabled = cur.jaMarked;
+    f.appendChild(ja);
+  }
+  if (ffButton(cur)) f.appendChild(btn('Not a false friend', 'small', onFfReject)); // the banner has its own
+  const rp = el('div', 'row');
+  rp.appendChild(btn('Replay', null, () => playClip(cur.sclips.arrival)));
+  if (cur.sentence) {
+    if (!fix) rp.appendChild(btn('Word', null, () => playClip(cur.sclips.word)));
+    rp.appendChild(btn('Flag', null, onFlag));
+  } else if (cur.sentenceId) {
+    rp.appendChild(el('span', 'muted', 'Sentence flagged.'));
+  }
+  f.appendChild(rp);
+  f.appendChild(gradeRow(cur));
+  return f;
+}
+
+function viewDone() {
+  const f = document.createDocumentFragment();
+  const s = ui.summary || { reviews: 0, minutes: 0, pctPass: 0, pending: 0, failed: 0 };
+  const cur = session && session.current();
+  const waiting = cur && cur.mode === 'wait';
+  f.appendChild(el('h1', null, waiting ? 'Almost done' : 'Done'));
+  f.appendChild(header());
+  const pct = s.pctPass <= 1 ? s.pctPass * 100 : s.pctPass;
+  f.appendChild(el('div', 'big-stat', `${s.reviews} reviews \u00b7 ${Math.round(s.minutes)} min \u00b7 ${Math.round(pct)}%`));
+  const sticky = failBanner(); // C2: never says "saved" while a write has failed
+  if (sticky) f.appendChild(sticky);
+  else f.appendChild(el('div', 'muted', `saved, ${pending.size || s.pending || 0} pending`));
+  if (waiting) {
+    f.appendChild(el('div', 'note', waitText(cur)));
+    f.appendChild(btn('Continue', 'primary big', onContinue));
+  }
+  if (!waiting && ui.s6 && ui.s6.toneReady) f.appendChild(btn(toneLabel(), 'primary big', startTone)); // end-of-session offer
+  f.appendChild(btn('Home', waiting ? 'big' : 'primary big', goHome));
+  return f;
+}
+
+function field(label, input) {
+  const d = el('label', 'field');
+  d.appendChild(el('span', null, label));
+  d.appendChild(input);
+  return d;
+}
+
+function viewSettings() {
+  const f = document.createDocumentFragment();
+  f.appendChild(el('h1', null, 'Settings'));
+  f.appendChild(header());
+  const num = (v, min, max) => {
+    const i = el('input');
+    i.type = 'number';
+    i.min = String(min);
+    i.max = String(max);
+    i.value = String(v);
+    return i;
+  };
+  const newPer = num(settings.new_per_day, 0, 50);
+  const budget = num(settings.budget_min, 5, 240);
+  const toneMin = num(settings.tone_min, 3, 10);
+  const zero = el('select');
+  const opts = [['', 'none']].concat(DAYS.map((d, i) => [String(i), d]));
+  for (const [v, t] of opts) {
+    const o = el('option', null, t);
+    o.value = v;
+    zero.appendChild(o);
+  }
+  zero.value = settings.zero_new_weekday === null || settings.zero_new_weekday === undefined ? '' : String(settings.zero_new_weekday);
+  const tone = el('input');
+  tone.type = 'checkbox';
+  tone.checked = !!settings.tone_colors;
+  const fuzz = el('input');
+  fuzz.type = 'checkbox';
+  fuzz.checked = !!settings.fuzz;
+  f.appendChild(field('New per day', newPer));
+  f.appendChild(field('Budget (minutes)', budget));
+  f.appendChild(field('Zero-new weekday', zero));
+  const clozeSel = el('select');
+  for (const [v, t] of [['pick', 'pick 1 of 4'], ['typed', 'type pinyin']]) {
+    const o = el('option', null, t);
+    o.value = v;
+    clozeSel.appendChild(o);
+  }
+  clozeSel.value = settings.cloze_input || 'pick';
+  f.appendChild(field('Tone block (minutes)', toneMin));
+  f.appendChild(field('Cloze input', clozeSel));
+  f.appendChild(field('Tone colours', tone));
+  f.appendChild(field('Fuzz (dev only)', fuzz));
+  const stack = el('div', 'stack');
+  stack.appendChild(btn('Save', 'primary big', async () => {
+    const next = {
+      new_per_day: clampInt(newPer.value, 0, 50, settings.new_per_day), // C7: clamp, never fall back on 0
+      budget_min: clampInt(budget.value, 5, 240, settings.budget_min),
+      zero_new_weekday: zero.value === '' ? null : Number(zero.value),
+      probable_per_day: settings.probable_per_day,
+      tone_colors: tone.checked,
+      tone_min: clampInt(toneMin.value, 3, 10, settings.tone_min),
+      fuzz: fuzz.checked,
+      cloze_input: clozeSel.value,
+    };
+    try {
+      await saveSettings(next);
+      await goHome();
+    } catch (e) {
+      fail(e);
+    }
+  }));
+  stack.appendChild(btn('Back', 'big', goHome));
+  f.appendChild(stack);
+  f.appendChild(btn('Pasted texts', 'big', openPastes));
+  f.appendChild(mockSection());
+  f.appendChild(syncSection());
+  const dev = el('div', 'stack dev');
+  const retake = btn('Retake placement (dev)', null, openPlacement);
+  if (!ui.s6 || ui.s6.realReview) retake.disabled = true; // seeds are history once a real review exists
+  dev.appendChild(retake);
+  dev.appendChild(btn('Reset local data (dev)', 'danger', resetData));
+  f.appendChild(dev);
+  return f;
+}
+
+async function saveSettings(next) {
+  const ts = now();
+  for (const key of Object.keys(next)) {
+    if (JSON.stringify(next[key]) === JSON.stringify(settings[key])) continue;
+    await store.appendEvent({ id: uuidv7(ts, Math.random), device, ts, type: 'settings', payload: { key, value: next[key] } });
+  }
+  const fuzzChanged = next.fuzz !== settings.fuzz;
+  settings = Object.assign({}, settings, next);
+  await store.setMeta('settings_user', settings);
+  if (fuzzChanged) await initScheduler(true);
+  await makeSession();
+}
+
+async function resetData() {
+  if (!confirm('Delete ALL local data (reviews, cards, items) in this browser?')) return;
+  try {
+    // closes this tab's connection first; other tabs close theirs on versionchange. If one still holds it,
+    // the delete waits: the page is locked with a message (the store is closed, so nothing may run on it).
+    await store.deleteDatabase(() => {
+      ui.fatal = 'Reset is waiting for other tabs of this app: close them, then reload this page.';
+      render();
+    });
+    location.reload();
+  } catch (e) {
+    ui.fatal = 'Reset failed (' + String((e && e.message) || e) + '). Reload the page.';
+    try { await store.init(); } catch (e2) { /* the reload will reopen it */ }
+    render();
+  }
+}
+
+// ---- render ----
+function render() {
+  if (ui.view === 'home' && !ui.loading) checkDay();
+  root.classList.toggle('no-tone', !(settings && settings.tone_colors));
+  // C3: a SCREEN change opens a 350 ms window that swallows taps. A re-render of the same screen (a failed-write
+  // banner, a setting toggle) does not re-arm it, so a deliberate tap is never dropped.
+  const c = session && session.current ? session.current() : null;
+  const key = [ui.fatal ? 'fatal' : '', ui.loading ? 'loading' : '', ui.view, c && c.mode, c && c.card && c.card.id, c && c.item && c.item.id, !!ui.revealed, session && session.summary ? session.summary().reviews : 0,
+    ui.tone && ui.tone.trial && ui.tone.trial.n, ui.tone && !!ui.tone.res, ui.tone && !!ui.tone.done,
+    ui.place && ui.place.stage, ui.place && ui.place.trial && ui.place.trial.n, ui.place && ui.place.ci,
+    ui.paste && ui.paste.stage, ui.pastes && ui.pastes.open && ui.pastes.open.id, ui.pastes && ui.pastes.confirm,
+    ui.check && ui.check.answers.length, ui.check && ui.check.revealed, ui.check && ui.check.done].join('|');
+  if (key !== lastScreenKey) { lockUntil = performance.now() + LOCK_MS; lastScreenKey = key; }
+  const f = document.createDocumentFragment();
+  if (ui.fatal) {
+    f.appendChild(el('div', 'banner', ui.fatal));
+    f.appendChild(btn('Reload', 'primary big', () => location.reload()));
+  } else if (ui.loading) {
+    f.appendChild(el('p', 'muted', 'Loading...'));
+  } else {
+    if (ui.err) f.appendChild(el('div', 'banner', ui.err));
+    if (!session && ui.view !== 'settings') {
+      // boot failed before a session existed
+    } else if (ui.view === 'settings') f.appendChild(viewSettings());
+    else if (ui.view === 'card') f.appendChild(viewCard());
+    else if (ui.view === 'done') f.appendChild(viewDone());
+    else if (ui.view === 'tone') f.appendChild(viewTone());
+    else if (ui.view === 'stats') f.appendChild(viewStats());
+    else if (ui.view === 'check') f.appendChild(viewCheck());
+    else if (ui.view === 'placement') f.appendChild(viewPlacement());
+    else if (ui.view === 'paste') f.appendChild(viewPaste());
+    else if (ui.view === 'pastes') f.appendChild(viewPastes());
+    else f.appendChild(viewHome());
+  }
+  root.replaceChildren(f);
+}
+
+// ---- offline shell (sw.js) ----
+// The notice sits outside #app, so render() never wipes it. Nothing reloads until he taps the button.
+// What a reload would cut off, as the question to ask first (in the page: window.confirm is unreliable standalone).
+function unsavedWork() {
+  if (ui.view === 'check' && ui.check && !ui.check.done) {
+    return 'Reload now? The check ends here; the answers so far are kept.';
+  }
+  if (ui.paste && ui.paste.text.trim()) return 'Reload now? The pasted text is not saved and will be lost.';
+  return null;
+}
+
+function registerShell() {
+  const local = location.hostname === '127.0.0.1' || location.hostname === 'localhost';
+  if (!('serviceWorker' in navigator) || (location.protocol !== 'https:' && !local)) return;
+  const sw = navigator.serviceWorker;
+  let asked = false;
+  let notice = null;
+  sw.addEventListener('controllerchange', () => { if (asked) location.reload(); });
+  const offer = (worker) => {
+    if (!sw.controller) return; // first install: there is nothing older to replace
+    if (notice) notice.remove();
+    const box = el('div', 'note');
+    notice = box;
+    const reload = async () => {
+      asked = true;
+      if (ui.check && !ui.check.done) finishCheck(); // same as Stop
+      await flushTrials();
+      await Promise.allSettled([...pending]);
+      ready(); // the page reloads on controllerchange; until then the plain notice is back
+      worker.postMessage({ type: 'skip-waiting' });
+    };
+    function ready() {
+      box.replaceChildren(el('span', null, 'Update ready. '), btn('Reload', null, () => {
+        const question = unsavedWork();
+        if (!question) return reload();
+        box.replaceChildren(el('span', null, `${question} `), btn('Reload anyway', null, reload), btn('Cancel', null, ready));
+        return undefined;
+      }));
+    }
+    ready();
+    document.body.prepend(box);
+  };
+  sw.register('./sw.js', { scope: './' }).then((reg) => {
+    if (reg.waiting) offer(reg.waiting);
+    reg.addEventListener('updatefound', () => {
+      const w = reg.installing;
+      if (w) w.addEventListener('statechange', () => { if (w.state === 'installed') offer(w); });
+    });
+    // a Home Screen app is resumed far more often than it is loaded
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') reg.update().catch(() => {});
+    });
+  }).catch(() => {}); // no service worker: the app still runs, only offline cold open is missing
+}
+
+boot();
+registerShell();
