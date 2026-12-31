@@ -78,6 +78,7 @@ import {
   DEFAULT_SECONDS, DEFAULT_RATES, L4_MAX,
 } from './budget.js';
 import { pickSentence, cardClips, bySentenceItem } from './sentences.js';
+import { recallPrompt, recallReady, recallOrder, sameMeaning } from './recall.js';
 import { foldCards, foldStatus, applyStatus, readingUnlock } from './fold.js';
 import { isCorrection, namedHanzi } from './intake.js';
 import { dayKey, dayStart } from './day.js';
@@ -86,7 +87,7 @@ import { uuidv7, defaultRand, canonicalJson } from './util.js';
 export const VOICE_V1 = 'zh-CN-XiaoxiaoNeural';
 export const ffButton = (cur) => !!(cur.item && cur.item.false_friend) && !cur.ffBanner;
 const DEFER_AFTER = 2;
-export const REVIEW_MODES = ['L1', 'L2', 'L3', 'L4', 'R'];
+export const REVIEW_MODES = ['L1', 'L2', 'L3', 'L4', 'R', 'W'];
 // equal as canonical JSON; Planner check (speed only): identical fields are found without building the strings
 function sameState(a, b) {
   const keys = Object.keys(a);
@@ -135,7 +136,7 @@ export function createSession({
   let cur = { mode: 'done', card: null, item: null, lane: null, clips: null };
   const tally = { reviews: 0, pass: 0, ms: 0, pending: 0, failed: 0, skew: 0 };
 
-  const dayRec = (k) => { let r = ledger.get(k); if (!r) { r = { spent: 0, intro: 0, probed: 0, unlocked: 0, read: 0, rungs: 0, l4: new Set(), seen: new Set() }; ledger.set(k, r); } return r; };
+  const dayRec = (k) => { let r = ledger.get(k); if (!r) { r = { spent: 0, intro: 0, probed: 0, unlocked: 0, read: 0, rungs: 0, recall: 0, w: new Set(), l4: new Set(), seen: new Set() }; ledger.set(k, r); } return r; };
   // effective scheduling time of a card: never at or before its own state_t (clock moved backwards)
   function effTime(card) {
     const t = now();
@@ -169,8 +170,12 @@ export function createSession({
     if (card.type === 'L2') return (item.syl || []).length > 0;
     if (card.type === 'L3') return usableL3(item.id).length > 0;
     if (card.type === 'L4') return hasModel(item);
+    if (card.type === 'W') return canRecall(item);
     return true;
   }
+
+  // W needs an English prompt, and the word's clip for the answer
+  const canRecall = (item) => !!recallPrompt(item) && !!(item.clips && item.clips.v1) && playable(item.clips.v1);
 
   // holdout sentences belong to the transfer check: they never lend an L4 model its clip
   const served = (itemId) => (sentences.get(itemId) || []).filter((s) => !s.holdout);
@@ -218,7 +223,7 @@ export function createSession({
     let sum = 0;
     for (const c of cards.values()) {
       if (c.state.st !== 0 && c.state.due >= rollover) continue; // Planner check (speed only): the cheapest test first
-      if (skip.has(c.id) || (c.type === 'R' && c.state.st === 0) || c.suspended || c.held) continue;
+      if (skip.has(c.id) || (c.type === 'R' && c.state.st === 0) || c.suspended || c.held || recallWaits(c, today)) continue;
       const item = items.get(c.item_id);
       if (!item || item.status === 'suspended') continue;
       const { st: state, step, due } = c.state;
@@ -235,6 +240,19 @@ export function createSession({
     return sum;
   }
 
+  // S13: another card of the word was shown today, so its recall waits a day (also after a reload)
+  const recallWaits = (c, today) => c.type === 'W' && today.seen.has(c.item_id) && !today.w.has(c.id);
+
+  // W cards of the study day: done, due now, or falling due before the next 04:00 rollover
+  function recallLoad(t, today) {
+    const end = dayStart(dayStart(t) + 36 * 3600000);
+    const load = new Set(today.w);
+    for (const c of cards.values()) {
+      if (c.type === 'W' && c.state.st !== 0 && c.state.due < end && !c.suspended && !recallWaits(c, today) && servable(c)) load.add(c.id);
+    }
+    return load.size;
+  }
+
   // The due queue. Cards with nothing to show stay out, and so do due L4 cards beyond the day's cap; the cap's slots
   // go to L4 cards that are not buried under a sibling.
   function dueQueue(t, today) {
@@ -243,7 +261,7 @@ export function createSession({
     const horizon = t + REVIEW_AHEAD_MS;
     const list = [];
     for (const c of cards.values()) {
-      if (c.state.st !== 0 && !c.suspended && !c.held && !(c.state.due > horizon) && servable(c)) list.push(c);
+      if (c.state.st !== 0 && !c.suspended && !c.held && !(c.state.due > horizon) && !recallWaits(c, today) && servable(c)) list.push(c);
     }
     const build = (l) => buildQueue({ cards: l, items, now: t, shownItems: shown, focusTags: st.focus_tags || [] });
     let q = build(list);
@@ -255,12 +273,32 @@ export function createSession({
     return { ...q, over, l4Today: today.l4.size + Math.min(room, due.length) };
   }
 
-  // lane iv (design 8.1): New reading cards, then the next rung of each eligible item and the rebuilt '@vN' cards.
-  // A pending R card does not block the item's rungs: planDay takes one of them.
-  function unlockCandidates(today) {
+  // items with something shown, due or waiting today: no new card of theirs
+  function busyItems(today) {
     const busy = new Set([...today.seen, ...shown.keys()]);
     for (const e of [...queue, ...buried, ...waiting]) busy.add(e.card.item_id);
     for (const d of deferred) if (cards.has(d.card_id)) busy.add(cards.get(d.card_id).item_id);
+    return busy;
+  }
+
+  // S13: words that settled on L1 and have no recall card yet, the shakiest first
+  function recallCandidates(busy) {
+    if (!(st.recall_per_day > 0)) return [];
+    const out = [];
+    for (const itemId of started) {
+      const id = `${itemId}#W`;
+      if (busy.has(itemId) || cards.has(id)) continue;
+      const item = items.get(itemId);
+      const l1 = activeCards(mine(itemId)).L1;
+      if (!recallReady({ item, l1, reviews: revs.get(itemId) || [] }) || !canRecall(item)) continue;
+      out.push({ type: 'W', item_id: itemId, id, s: l1.state.s, at: l1.unlocked_at });
+    }
+    return out.sort(recallOrder);
+  }
+
+  // lane iv (design 8.1): New reading cards, then the next rung of each eligible item and the rebuilt '@vN' cards.
+  // A pending R card does not block the item's rungs: planDay takes one of them.
+  function unlockCandidates(busy) {
     const reads = []; const ups = [];
     for (const itemId of dirty) {
       const item = items.get(itemId);
@@ -331,13 +369,15 @@ export function createSession({
     const today = dayRec(dayKey(t)); // a 04:00 rollover mid-session lands on a fresh entry (A2)
     const live = dueQueue(t, today);
     ({ queue, buried, waiting } = live);
+    const busy = busyItems(today);
     planned = planDay({
       dueQueue: queue, buried,
       newCandidates: newCandidates(allItems, cards, allItems.length, runway, st.new_per_day, started, duo),
       newFirst: !!st.weak_rank && st.weak_rank[0] === 'words',
       probableCandidates: probableCandidates(allItems, cards, st.probable_per_day, started, duo),
       keepUnlock: keepUnlock(today),
-      unlockCandidates: unlockCandidates(today),
+      unlockCandidates: unlockCandidates(busy),
+      recallCandidates: recallCandidates(busy), recallToday: today.recall, recallLoad: recallLoad(t, today),
       unlockedToday: today.unlocked + today.read, readToday: today.read, l4Today: live.l4Today,
       settings: st, spentTodaySec: today.spent, introducedToday: today.intro, probedToday: today.probed, secs, rates,
       pendingSec: pendingSec(t, today, live), now: t,
@@ -367,6 +407,9 @@ export function createSession({
     cur.ffBanner = (mode === 'L0' || mode === 'L1') && !!item.false_friend && !bannered.has(item.id) && !hadL0.has(item.id)
       && !(history.get(item.id) || []).length;
     if (cur.ffBanner) bannered.add(item.id);
+    if (mode === 'W') {
+      cur.recall = { ...recallPrompt(item), also: sameMeaning(item, [...started].map((id) => items.get(id)).filter(Boolean)) };
+    }
     cur.sclips = cardClips({ sentence, item, card, playable });
     cur.arrivalFast = mode === 'L1' && cur.sclips.kind === 'fast'; // kept for the row even after a flag
     // L0: the word, then its sentence. L1: the sentence alone (the word when there is none).
@@ -382,7 +425,7 @@ export function createSession({
       cur.arrival = [cur.sclips.arrival];
     }
     if (mode === 'L4') cur.production = productionOf(item, served(item.id));
-    if (mode === 'L2' || mode === 'L4' || mode === 'R') cur.arrival = []; // nothing to hear before he answers
+    if (mode === 'L2' || mode === 'L4' || mode === 'R' || mode === 'W') cur.arrival = []; // nothing to hear before he answers
     return cur;
   }
 
@@ -430,7 +473,8 @@ export function createSession({
     if (owed) return showCard(owed);
     const { picks } = planned;
     const wordsFirst = !!st.weak_rank && st.weak_rank[0] === 'words';
-    const pick = [...picks.new_floor, ...picks.probable,
+    // recall comes before the new words, so stopping early does not skip it
+    const pick = [...picks.recall, ...picks.new_floor, ...picks.probable,
       ...(wordsFirst ? [...picks.new_more, ...picks.unlock] : [...picks.unlock, ...picks.new_more])][0];
     if (pick && pick.item_id) return showUnlock(pick, t);
     if (pick) {
@@ -532,12 +576,14 @@ export function createSession({
     Object.assign(dayRec(today), {
       spent: spentTodaySec(rows, todayIntro), intro: todayIntro.length, probed: todayAll.length - todayIntro.length,
       // a rebuilt card counts by its first rating (its `unlock` is the laptop's)
-      unlocked: unlocks.filter((e) => dayKey(e.ts) === today && !e.payload.card_id.includes('#R')
+      unlocked: unlocks.filter((e) => dayKey(e.ts) === today && !/#[RW]$/.test(e.payload.card_id)
         && versionOf(e.payload.card_id) === 1).length
-        + rows.filter((r) => r.type !== 'R' && r.pre && r.pre.st === 0 && versionOf(r.card_id) > 1).length,
+        + rows.filter((r) => r.type !== 'R' && r.type !== 'W' && r.pre && r.pre.st === 0 && versionOf(r.card_id) > 1).length,
       read: rows.filter((r) => r.type === 'R' && r.pre && r.pre.st === 0).length,
       rungs: unlocks.filter((e) => dayKey(e.ts) === today && /#L[23]$/.test(e.payload.card_id)).length
         + rows.filter((r) => /^L[23]$/.test(r.type) && r.pre && r.pre.st === 0 && versionOf(r.card_id) > 1).length,
+      recall: rows.filter((r) => r.type === 'W' && r.pre && r.pre.st === 0).length,
+      w: new Set(rows.filter((r) => r.type === 'W').map((r) => r.card_id)),
       l4: new Set(rows.filter((r) => r.type === 'L4').map((r) => r.card_id)),
       seen: new Set([...rows.map((r) => r.item_id), ...todayAll.map((e) => e.payload.item_id)]),
     });
@@ -694,6 +740,7 @@ export function createSession({
   }
 
   function countUnlock(t, type) {
+    if (type === 'W') return; // its own lane (grade counts it)
     const r = dayRec(dayKey(t));
     r.unlocked++;
     if (type === 'L2' || type === 'L3') r.rungs++;
@@ -745,7 +792,7 @@ export function createSession({
       countUnlock(t, card.type);
     } else if (pre.st === 0 && card.type !== 'R' && versionOf(card.id) > 1) countUnlock(t, card.type);
     if (cur.evidence) events.push({ id: uuidv7(t, rand), device, ts: t, type: 'tone_trial', payload: { ...cur.evidence, voice } });
-    if (rating === 1 && card.type !== 'R' && isLeech(post)) {
+    if (rating === 1 && card.type !== 'R' && card.type !== 'W' && isLeech(post)) {
       card.suspended = true;
       events.push({ id: uuidv7(t, rand), device, ts: t, type: 'leech', payload: { item_id: item.id, card_id: card.id, lapses: post.lapses } });
       if (secondLeech(card.id)) item.status = 'suspended';
@@ -766,6 +813,7 @@ export function createSession({
     rec.seen.add(card.item_id);
     if (card.type === 'L4') rec.l4.add(card.id);
     if (card.type === 'R' && pre.st === 0) rec.read++;
+    if (card.type === 'W') { rec.w.add(card.id); if (pre.st === 0) rec.recall++; }
     rec.spent += capMs(card.type, dur) / 1000; tally.ms += dur; tally.reviews++; if (rating >= 2) tally.pass++;
     const own = deferred.findIndex((d) => d.card_id === card.id);
     if (own >= 0) deferred.splice(own, 1);

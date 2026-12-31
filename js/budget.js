@@ -1,5 +1,5 @@
 // budget.js - per-type times, single time-budget lane fill, backlog mode. API:
-//   DEFAULT_SECONDS {L0,L1,probable,L2,L3,L4,R};  UNLOCK_SEC = 40;  MIN_SAMPLES = 50
+//   DEFAULT_SECONDS {L0,L1,probable,L2,L3,L4,R,W};  UNLOCK_SEC = 40;  MIN_SAMPLES = 50
 //   DEFAULT_SETTINGS {new_per_day:10, budget_min:30, probable_per_day:15, zero_new_weekday:null, tone_colours:true, fuzz:true}
 //   L0_CAP_MS = 120000, CARD_CAP_MS = 60000;  capMs(type, ms) -> ms capped for budget use (L0 120 s, all others 60 s)
 //   spentTodaySec(rows, introEvents) -> seconds: sum of capped dur_ms of review rows + introduce events
@@ -27,8 +27,11 @@
 //     keepUnlock {kind:'R'|'rung' (L2/L3), n}: before the unlock lane is filled in list order, up to n candidates of
 //     that kind get their slot and seconds (same caps), so the kind listed last cannot starve. picks.unlock keeps the
 //     list order.
+//     recallCandidates (S13, type W): own lane, filled after new_floor; at most recall_per_day - recallToday, and
+//        RECALL_LOAD - recallLoad (W cards done or due today). A new W card costs its learning steps at the W time; its
+//        item gets no unlock that day.
 //     newFirst (S12, words ranked weakest): the new_more lane fills before the unlock lane.
-//     {lanes:{due,new_floor,probable,unlock,new_more} (counts), picks:{same keys -> arrays},
+//     {lanes:{due,new_floor,recall,probable,unlock,new_more} (counts), picks:{same keys -> arrays},
 //      backlog, estMinutes, dueSec, plannedSec, remainingSec}
 //     unlockCandidates (lane iv, design 8.1): {type:'L2'|'L3'|'L4'|'R', ...}, taken in order. At most UNLOCK_MAX = 15
 //        a day in all, of which L4 <= L4_MAX = 3 (l4Today = L4 cards already reviewed or due today) and New R cards
@@ -46,8 +49,9 @@ import { weekday } from './day.js';
 import { median } from './util.js';
 import { LEARNING_STEPS, RELEARNING_STEPS } from './sched.js';
 import { isCorrection } from './intake.js';
+import { RECALL_LOAD } from './recall.js';
 
-export const DEFAULT_SECONDS = { L0: 30, L1: 12, probable: 8, L2: 12, L3: 15, L4: 25, R: 6 };
+export const DEFAULT_SECONDS = { L0: 30, L1: 12, probable: 8, L2: 12, L3: 15, L4: 25, R: 6, W: 10 };
 export const DEFAULT_RATES = { pLapse: 0.10, pFail: 0.30 };
 export const UNLOCK_SEC = 40;
 export const UNLOCK_MAX = 15;
@@ -58,6 +62,7 @@ export const OPTIONAL_TARGET = 0.9;
 const RATE_WINDOW_MS = 30 * 86400000;
 export const DEFAULT_SETTINGS = {
   new_per_day: 10, budget_min: 30, probable_per_day: 15, zero_new_weekday: null, tone_colours: true, fuzz: true,
+  recall_per_day: 0, // the app turns it on (app.js DEFAULTS); 0 keeps the older sim gates comparable
 };
 
 export const L0_CAP_MS = 120000;
@@ -176,6 +181,7 @@ export function probableCandidates(items, cards, limit = Infinity, have = studie
 
 export function planDay({
   dueQueue = [], buried = [], newCandidates: newC = [], probableCandidates = [], unlockCandidates = [],
+  recallCandidates = [], recallToday = 0, recallLoad = 0,
   settings = {}, spentTodaySec = 0, introducedToday = 0, probedToday = 0, secs = DEFAULT_SECONDS, rates = DEFAULT_RATES,
   pendingSec = 0, unlockedToday = 0, readToday = 0, l4Today = 0, newFirst = false, keepUnlock = null, now,
 }) {
@@ -185,7 +191,7 @@ export function planDay({
   const st = { ...DEFAULT_SETTINGS, ...settings };
   const budget = st.budget_min * 60;
   const remainingSec = Math.max(0, budget - spentTodaySec);
-  const picks = { due: dueQueue, new_floor: [], probable: [], unlock: [], new_more: [] };
+  const picks = { due: dueQueue, new_floor: [], recall: [], probable: [], unlock: [], new_more: [] };
   const relearn = R.pLapse * RELEARNING_STEPS.length * S.L1; // per due card
   const dueSec = dueQueue.reduce((a, e) => a + (S[e.card.type] ?? S.L1) + relearn, 0);
   const result = (backlog, plannedSec) => ({
@@ -212,6 +218,8 @@ export function planDay({
     used = take(newC, floor, newCost, picks.new_floor);
   }
   left -= (1 - OPTIONAL_TARGET) * budget; // the lanes below are optional
+  const recallMax = Math.min(st.recall_per_day - recallToday, RECALL_LOAD - recallLoad);
+  take(recallCandidates, Math.max(0, recallMax), S.W * (1 + LEARNING_STEPS.length), picks.recall);
   if (!zero) {
     const probeCost = S.probable + R.pFail * LEARNING_STEPS.length * S.L1;
     take(probableCandidates, Math.max(0, st.probable_per_day - probedToday), probeCost, picks.probable);
@@ -224,7 +232,7 @@ export function planDay({
   if (newFirst) fillNew();
   const room = { L4: L4_MAX - l4Today, R: READ_MAX - readToday };
   const readCost = S.R * (1 + LEARNING_STEPS.length);
-  const taken = new Set(); // one card per item a day
+  const taken = new Set(picks.recall.map((c) => c.item_id)); // one card per item a day
   const given = new Set();
   const give = (c) => {
     if (given.has(c) || given.size >= UNLOCK_MAX - unlockedToday) return false;

@@ -90,8 +90,12 @@ export function buildQueue({ cards, items, now, shownItems = null, focusTags = [
       // reviewed this session: only the same card (learning steps repeating) stays
       for (const e of list) (typeof sh === 'string' && e.card.id === sh ? keep : buriedSet).add(e);
     } else {
-      let best = list[0];
-      for (const e of list) if (e.r < best.r) best = e;
+      // S13: a recall card (W) yields to the item's other cards. Failed daily it would be due daily, and the
+      // listening review of the very word he forgets would never come back.
+      const others = list.filter((e) => e.card.type !== 'W');
+      const pool = others.length ? others : list;
+      let best = pool[0];
+      for (const e of pool) if (e.r < best.r) best = e;
       for (const e of list) (e === best ? keep : buriedSet).add(e);
     }
   }

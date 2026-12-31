@@ -43,7 +43,7 @@ import { probeOffer, transferOffer, checkEvent, mockPayload } from './probe.js';
 
 const APP_VER = 'S7-dev';
 const DB_NAME = 'mandarin_srs';
-const DEFAULTS = { new_per_day: 15, budget_min: 60, /* James 12-24: 15 new words a day; sim says ~55-60 min */ zero_new_weekday: null, probable_per_day: 15, tone_colors: true, fuzz: true, tone_min: TONE_MINUTES[0], cloze_input: 'pick', weak_rank: WEAK_KEYS };
+const DEFAULTS = { new_per_day: 15, recall_per_day: 10, /* S13 */ budget_min: 60, /* James 12-24: 15 new words a day; sim says ~55-60 min */ zero_new_weekday: null, probable_per_day: 15, tone_colors: true, fuzz: true, tone_min: TONE_MINUTES[0], cloze_input: 'pick', weak_rank: WEAK_KEYS };
 const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const root = document.getElementById('app');
 
@@ -1175,7 +1175,7 @@ function dashboardPanels(d) {
   const plan = planLines(ui.weekly);
   out.push(panel('Weekly plan', ...(plan.length ? plan : ['no plan yet']).map((t) => el('p', 'pasted', t))));
   out.push(panel('True retention (7 d / 28 d)', ...Object.entries(d.retention)
-    .map(([type, w]) => textLine(type, `${pct(w.d7)} / ${pct(w.d28)}`))));
+    .map(([type, w]) => textLine(type === 'W' ? 'Recall' : type, `${pct(w.d7)} / ${pct(w.d28)}`))));
   const top = Math.max(d.budget_min, ...d.minutes.map((m) => m.minutes));
   out.push(panel(`Minutes a day (budget ${d.budget_min})`,
     ...d.minutes.map((m) => barLine(shortDay(m.day), m.minutes, top,
@@ -1256,8 +1256,8 @@ function viewHome() {
   f.appendChild(header());
   const h = ui.home;
   if (h) {
-    const checks = session.plan().lanes.probable; // probable checks on offer today
-    f.appendChild(el('div', 'status', `Due ${h.due} (~${Math.round(h.dueMinutes)} min) \u00b7 New ${h.newToday}${checks ? ` \u00b7 Check ${checks}` : ''} \u00b7 Unsynced ${h.unsynced}`));
+    const { probable: checks, recall } = session.plan().lanes; // probable checks on offer today
+    f.appendChild(el('div', 'status', `Due ${h.due} (~${Math.round(h.dueMinutes)} min) \u00b7 New ${h.newToday}${recall ? ` \u00b7 Recall ${recall}` : ''}${checks ? ` \u00b7 Check ${checks}` : ''} \u00b7 Unsynced ${h.unsynced}`));
     if (h.backlog) f.appendChild(el('div', 'note', 'Backlog mode: only due cards today, no new items.'));
   }
   const duo = ui.s6 && ui.s6.duoCounts;
@@ -1793,7 +1793,30 @@ function viewR(cur) {
   return f;
 }
 
-const LADDER_VIEWS = { L2: viewL2, L3: viewL3, L4: viewL4, R: viewR };
+// S13: English -> say it. Nothing Chinese is on screen before Show.
+function viewW(cur) {
+  const f = document.createDocumentFragment();
+  const { text, syllables, also } = cur.recall;
+  f.appendChild(el('div', 'muted', 'Say it in Chinese'));
+  f.appendChild(el('p', 'gloss', text));
+  f.appendChild(el('div', 'muted', `${syllables} syllable${syllables === 1 ? '' : 's'}`));
+  if (!ui.revealed) {
+    f.appendChild(btn('Show', 'primary big', () => revealWith(() => session.commit('show'), (c) => [c.sclips.word])));
+    return f;
+  }
+  f.appendChild(wordDetails(cur.item));
+  if (also.length) {
+    f.appendChild(el('div', 'note', 'Also counts: ' + also.slice(0, 4).map((i) => `${i.hanzi} ${i.pinyin_marks || ''}`.trim()).join(', ')));
+  }
+  const rp = el('div', 'row');
+  rp.appendChild(btn('Replay', null, () => playClip(cur.sclips.word)));
+  rp.appendChild(btn('Slow', null, () => playClip((cur.item.clips || {}).v1_slow)));
+  f.appendChild(rp);
+  f.appendChild(gradeRow(cur));
+  return f;
+}
+
+const LADDER_VIEWS = { L2: viewL2, L3: viewL3, L4: viewL4, R: viewR, W: viewW };
 
 function viewCard() {
   const f = document.createDocumentFragment();
@@ -1906,6 +1929,7 @@ function viewSettings() {
   };
   const drawn = structuredClone(settings); // what this screen shows: Save compares with it, not with later values
   const newPer = num(settings.new_per_day, 0, 50);
+  const recall = num(settings.recall_per_day, 0, 25);
   const budget = num(settings.budget_min, 5, 240);
   const toneMin = num(settings.tone_min, 3, 12);
   const zero = el('select');
@@ -1923,6 +1947,7 @@ function viewSettings() {
   fuzz.type = 'checkbox';
   fuzz.checked = !!settings.fuzz;
   f.appendChild(field('New per day', newPer));
+  f.appendChild(field('Recall words per day', recall));
   f.appendChild(field('Budget (minutes)', budget));
   f.appendChild(field('Zero-new weekday', zero));
   const clozeSel = el('select');
@@ -1961,6 +1986,7 @@ function viewSettings() {
     ui.saving = true;
     const next = {
       new_per_day: clampInt(newPer.value, 0, 50, drawn.new_per_day), // C7: clamp, never fall back on 0
+      recall_per_day: clampInt(recall.value, 0, 25, drawn.recall_per_day),
       budget_min: clampInt(budget.value, 5, 240, drawn.budget_min),
       zero_new_weekday: zero.value === '' ? null : Number(zero.value),
       tone_colors: tone.checked,

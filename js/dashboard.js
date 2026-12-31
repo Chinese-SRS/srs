@@ -19,7 +19,7 @@ import { capMs } from './budget.js';
 
 export const MATURE_S = 21;
 export const TREND_DAYS = 14;
-const TYPES = ['L1', 'L2', 'L3', 'L4', 'R'];
+const TYPES = ['L1', 'L2', 'L3', 'L4', 'R', 'W'];
 const COACH_KEYS = ['ok', 'last_run', 'runway_days', 'paused', 'rejecting', 'rejection_rate', 'flags', 'calls', 'cost_usd', 'route'];
 
 export function addDays(day, n) {
@@ -177,7 +177,7 @@ export function weakMismatch({ now, rank, reviews = [], events = [] }) {
   const lists = {
     tones: events.filter((e) => e.type === 'tone_trial' && e.payload.context === 'block' && recent(e))
       .map((e) => !e.payload.correct),
-    words: real.filter((r) => r.type === 'L1').map((r) => r.rating === 1),
+    words: real.filter((r) => r.type === 'L1' || r.type === 'W').map((r) => r.rating === 1),
     listening: real.filter((r) => r.type === 'L2' || r.type === 'L3').map((r) => r.rating === 1),
     reading: real.filter((r) => r.type === 'R').map((r) => r.rating === 1),
   };
