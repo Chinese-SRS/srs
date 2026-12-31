@@ -128,6 +128,90 @@ export function computeDashboard({ now, settings = {}, items = [], cards = [], r
   };
 }
 
+// ---- S12: tone-pair grid, weakness ranking, Duolingo counts (phone only: no dashboard.py twin) ----
+export const WEAK_KEYS = ['tones', 'words', 'listening', 'reading'];
+export const TONE_MINUTES = [12, 9, 6, 4];
+export const GRID_DAYS = 28;
+export const GRID_MIN = 4;
+export const MISS_DAYS = 14;
+export const MISS_MIN = 30;
+export const MISS_GAP = 0.10;
+export const NOTE_EVERY = 7;
+
+export function weakRank(v) {
+  return Array.isArray(v) && v.length === WEAK_KEYS.length && WEAK_KEYS.every((k) => v.includes(k)) ? v : WEAK_KEYS;
+}
+
+// The tone minutes to save: a number he changed himself wins; else a new place for 'tones' in the ranking sets it.
+export function toneMinFor(oldRank, newRank, oldMin, typedMin) {
+  const at = newRank.indexOf('tones');
+  return typedMin === oldMin && at !== oldRank.indexOf('tones') ? TONE_MINUTES[at] : typedMin;
+}
+
+// first tone x second tone over the tone-block trials of the last 28 days; weakest = the 3 lowest with n >= 4
+export function toneGrid(events, now) {
+  const from = addDays(dayKey(now), 1 - GRID_DAYS);
+  const cells = {};
+  for (const e of events) {
+    const p = e.payload;
+    if (e.type !== 'tone_trial' || p.context !== 'block' || dayKey(e.ts) < from) continue;
+    for (const tag of p.tags || []) {
+      if (!tag.startsWith('tone.pair.')) continue;
+      const pair = tag.slice('tone.pair.'.length);
+      const c = cells[pair] || (cells[pair] = { pair, n: 0, pass: 0 });
+      c.n++;
+      if (!(p.fail_tags || []).includes(tag)) c.pass++;
+    }
+  }
+  for (const c of Object.values(cells)) c.rate = c.pass / c.n;
+  const weakest = Object.values(cells).filter((c) => c.n >= GRID_MIN && c.rate < 1)
+    .sort((a, b) => a.rate - b.rate || b.n - a.n || cmp(a.pair, b.pair)).slice(0, 3);
+  return { cells, weakest };
+}
+
+// {worst, rate, first, firstRate} when the last 14 days say the ranked-first skill is not the weakest; else null
+export function weakMismatch({ now, rank, reviews = [], events = [] }) {
+  const from = addDays(dayKey(now), 1 - MISS_DAYS);
+  const recent = (x) => dayKey(x.ts) >= from;
+  const real = reviews.filter((r) => !r.synthetic && recent(r));
+  const lists = {
+    tones: events.filter((e) => e.type === 'tone_trial' && e.payload.context === 'block' && recent(e))
+      .map((e) => !e.payload.correct),
+    words: real.filter((r) => r.type === 'L1').map((r) => r.rating === 1),
+    listening: real.filter((r) => r.type === 'L2' || r.type === 'L3').map((r) => r.rating === 1),
+    reading: real.filter((r) => r.type === 'R').map((r) => r.rating === 1),
+  };
+  const rate = {};
+  for (const [k, v] of Object.entries(lists)) if (v.length >= MISS_MIN) rate[k] = v.filter(Boolean).length / v.length;
+  const first = weakRank(rank)[0];
+  if (rate[first] === undefined) return null;
+  const worst = Object.keys(rate).sort((a, b) => rate[b] - rate[a])[0];
+  if (worst === first || rate[worst] - rate[first] < MISS_GAP - 1e-9) return null;
+  return { worst, rate: rate[worst], first, firstRate: rate[first] };
+}
+
+// shown all of the day it first appeared, then not for a week
+export function noteDue(shownDay, today) {
+  return !shownDay || shownDay === today || addDays(shownDay, NOTE_EVERY) <= today;
+}
+
+// {words, practice, solid, fresh}: practice = a card to study (a reading card alone is none); solid = L1 stability
+// >= 21 d; fresh = words first seen today, not counting the first import (the oldest `first` is all backlog)
+export function duoCounts(duo, cards, now) {
+  const words = (duo && duo.words) || [];
+  if (!words.length) return null;
+  const practice = new Set(cards.filter((c) => c.type !== 'R').map((c) => c.item_id));
+  const solid = new Set(cards.filter((c) => c.type === 'L1' && !c.suspended && c.state.s >= MATURE_S).map((c) => c.item_id));
+  const today = dayKey(now);
+  const oldest = words.map((w) => w.first).filter(Boolean).sort()[0];
+  return {
+    words: words.length,
+    practice: words.filter((w) => practice.has(w.id)).length,
+    solid: words.filter((w) => solid.has(w.id)).length,
+    fresh: words.filter((w) => w.first === today && w.first !== oldest).length,
+  };
+}
+
 // The laptop's weekly_plan output as plain lines. A suggestion only: nothing reads it to change a setting.
 export function planLines(weekly) {
   if (!weekly || typeof weekly !== 'object') return [];

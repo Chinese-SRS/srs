@@ -8,8 +8,21 @@
 //        ago (seeds and probable checks are not introductions)
 //   singleTrial(word) / disyllableTrial(word, words, rand) / pairTrial(pair, byId, rand) -> trial without voice
 //        trial = {kind:'single'|'disyllable'|'pair', contrast, item_id, word, options:[{label, syl, id?, hanzi?}], answer}
-//   createToneBlock({words, partnerWords?, pairs?, stats?, lapse?, rand, now, minutes=5, device, context='block', plan?})
-//        -> {next(), answer(index, rtMs), done(), drain(), summary(), accuracy(), current()}
+//   createToneBlock({words, partnerWords?, pairs?, stats?, lapse?, rand, now, minutes=5, device, context='block', plan?,
+//        duo?=null (meta `duo`), history?=[] (stored tone_trial events)})
+//        -> {next(), answer(index, rtMs), done(), drain(), summary(), accuracy(), current(), levels()}
+//   S12 levels (only with `duo` and without `plan`; else the 30/50/20 block of before):
+//        L1 single tones, L2 two-syllable pairs, L3 Duolingo words of 1-2 syllables (needs DUO_MIN = 12 of them), L4 tone
+//        changes (kind 'sandhi': the answer is what is HEARD, item.spoken_syl; tags tone.sandhi.33|bu|yi only). L1, L2
+//        and L4 draw from the Duolingo words alone once 12 of them fit the level. Minimal pairs: 1-syllable words in L1,
+//        longer in L2; they never count towards a level. The newest open level gets 60% of trials, earlier ones 40%.
+//   trialLevel(payload) -> 1..4|null   (pair trials null; an event without `level` counts by kind: single 1, disyllable 2)
+//   createLevelState(events) -> {apply(payload), open(available[]) -> level[]}   the next level opens once any 20
+//        trials in a row of the level before it are >= 85% right. Derived from events only, never stored.
+//   sandhiWords(list), sandhiTags(word), sandhiTrial(word, rand)
+//   alsoHeard(word, tones) -> a pattern that is never a WRONG option (disyllable and sandhi trials): NEVER_WRONG by
+//        hanzi (哪里: 2-0), and for a written 3-3-3 both 2-2-3 and 3-2-3
+//   levels() -> {open: level[], current: level|null} | null
 //        next() -> trial with {n, voice, clip} or null (time is up, or `plan` is used up)
 //        answer() -> {correct, wrong_syllables, playlist:[clip ids], event}   playlist is empty when correct
 //        drain() -> the tone_trial events not yet handed out (the caller writes them: every 10 trials and at the end)
@@ -24,6 +37,10 @@ import { uuidv7, defaultRand } from './util.js';
 export const VOICE_SINGLE = 'zh-CN-XiaoxiaoNeural';
 export const MIX = { single: 0.3, disyllable: 0.5, pair: 0.2 };
 export const POOL = { weak: 0.5, lapse: 0.3, random: 0.2 };
+export const LEVEL_WINDOW = 20;
+export const LEVEL_PASS = 0.85;
+export const NEWEST_SHARE = 0.6;
+export const DUO_MIN = 12;
 const DAY = 86400000;
 
 const MARK = { 1: '\u0304', 2: '\u0301', 3: '\u030c', 4: '\u0300' };
@@ -51,6 +68,37 @@ const sandhied = (w) => (w.sandhi || []).length > 0
 export function toneWords(list) {
   return (list || []).filter((w) => w.tone_clips && Object.keys(w.tone_clips).length > 0 && (w.syl || []).length > 0
     && w.syl.every((x) => x.t != null) && !sandhied(w));
+}
+
+// a word whose heard tones differ from its written ones, with one unambiguous heard pattern (2 to 4 syllables)
+export function sandhiWords(list) {
+  return (list || []).filter((w) => {
+    const syl = w.syl || [];
+    const heard = w.spoken_syl || [];
+    return w.tone_clips && Object.keys(w.tone_clips).length > 0 && sandhied(w)
+      && syl.length >= 2 && syl.length <= 4 && heard.length === syl.length
+      && syl.every((x) => x.t != null) && heard.every((x) => x.t != null)
+      && normTone(heard[0].t) > 0 && pattern(heard) !== pattern(syl) && !twoThirds(heard.map((x) => normTone(x.t)));
+  });
+}
+
+const RULE_TAG = { '3-3': '33', yi: 'yi', bu: 'bu' };
+export function sandhiTags(word) {
+  const rules = (word.sandhi || []).map((e) => RULE_TAG[e.rule]).filter(Boolean);
+  return [...new Set(rules.length ? rules : ['33'])].map((r) => `tone.sandhi.${r}`);
+}
+
+// a 3-3 is never heard as such (it sounds like 2-3), so no option may hold one
+const twoThirds = (tones) => tones.some((t, i) => t === 3 && tones[i + 1] === 3);
+
+// heard patterns that are also right for a word, so they are never offered as a wrong answer
+const NEVER_WRONG = { '哪里': ['2-0'] };
+
+export function alsoHeard(word, tones) {
+  if ((NEVER_WRONG[word.hanzi] || []).includes(tones.join('-'))) return true;
+  const written = word.syl.map((x) => normTone(x.t));
+  return written.some((t, i) => t === 3 && written[i + 1] === 3 && written[i + 2] === 3
+    && (tones[i] === 2 || tones[i] === 3) && tones[i + 1] === 2 && tones[i + 2] === 3);
 }
 
 export function playableWords(list, has) {
@@ -110,7 +158,7 @@ export function disyllableTrial(word, words, rand = defaultRand) {
     for (const y of [1, 2, 3, 4, 0]) {
       const p = `${x}-${y}`;
       // a 3-3 option would sound exactly like a written 2-3
-      if (p !== truth && !(p === '3-3' && truth === '2-3')) all.push({ p, tones: [x, y] });
+      if (p !== truth && !(p === '3-3' && truth === '2-3') && !alsoHeard(word, [x, y])) all.push({ p, tones: [x, y] });
     }
   }
   const mixed = shuffle(all, rand);
@@ -121,6 +169,62 @@ export function disyllableTrial(word, words, rand = defaultRand) {
     options: opts.map((c) => option(word.syl.map((x, i) => ({ s: markSyl(x.s, c.tones[i]), t: c.tones[i] })))),
     answer: opts.findIndex((c) => c.p === truth),
   };
+}
+
+export function sandhiTrial(word, rand = defaultRand) {
+  const heard = word.spoken_syl.map((x) => normTone(x.t));
+  const written = word.syl.map((x) => normTone(x.t)).join('-');
+  const truth = heard.join('-');
+  let all = [[]];
+  heard.forEach((_, i) => { all = all.flatMap((head) => (i ? [1, 2, 3, 4, 0] : [1, 2, 3, 4]).map((t) => [...head, t])); });
+  const off = (tones) => tones.filter((t, i) => t !== heard[i]).length;
+  // the written tones are the tempting wrong answer; then the patterns closest to what was heard
+  const rank = (tones) => (tones.join('-') === written ? 0 : off(tones));
+  const wrong = shuffle(all.filter((c) => c.join('-') !== truth && !twoThirds(c) && !alsoHeard(word, c)), rand)
+    .sort((a, b) => rank(a) - rank(b)).slice(0, 3);
+  const opts = shuffle([heard, ...wrong], rand);
+  return {
+    kind: 'sandhi', contrast: null, item_id: word.id, word,
+    options: opts.map((tones) => option(word.spoken_syl.map((x, i) => ({ s: markSyl(x.s, tones[i]), t: tones[i] })))),
+    answer: opts.findIndex((tones) => tones.join('-') === truth),
+  };
+}
+
+export function trialLevel(p) {
+  if (p.kind === 'pair') return null;
+  if (p.level >= 1 && p.level <= 4) return p.level;
+  if (p.kind === 'sandhi') return 4;
+  return p.kind === 'single' ? 1 : p.kind === 'disyllable' ? 2 : null;
+}
+
+export function createLevelState(events = []) {
+  const last = new Map(); // level -> its last LEVEL_WINDOW results
+  const passed = new Set();
+  const played = new Set(); // levels a trial was served from: they stay open
+  function apply(p) {
+    const level = p.context === 'block' ? trialLevel(p) : null;
+    if (!level) return;
+    if (p.level === level) played.add(level);
+    const a = last.get(level) || [];
+    a.push(p.correct ? 1 : 0);
+    if (a.length > LEVEL_WINDOW) a.shift();
+    last.set(level, a);
+    if (a.length >= LEVEL_WINDOW && a.reduce((x, y) => x + y, 0) >= LEVEL_PASS * LEVEL_WINDOW - 1e-9) passed.add(level);
+  }
+  events.filter((e) => e.type === 'tone_trial').sort((a, b) => a.ts - b.ts || (a.id < b.id ? -1 : 1))
+    .forEach((e) => apply(e.payload));
+  // `available` = the levels that have words, ascending; a level without words is stepped over
+  function open(available) {
+    const out = [];
+    let next = true;
+    for (const level of available) {
+      const is = next || played.has(level);
+      if (is) out.push(level);
+      next = is && passed.has(level);
+    }
+    return out;
+  }
+  return { apply, open };
 }
 
 export function pairTrial(pair, byId, rand = defaultRand) {
@@ -139,7 +243,7 @@ export function pairTrial(pair, byId, rand = defaultRand) {
 
 export function createToneBlock({
   words = [], partnerWords = [], pairs = [], stats = [], lapse = new Set(), rand = defaultRand, now = Date.now,
-  minutes = 5, device = 'phone', context = 'block', plan = null,
+  minutes = 5, device = 'phone', context = 'block', plan = null, duo = null, history = [],
 }) {
   const pool = toneWords(words);
   // a pair side may be an item with only its word clip (Xiaoxiao)
@@ -164,35 +268,62 @@ export function createToneBlock({
     pair: usablePairs,
   };
 
-  function buckets(kind) {
+  // S12: the pools of each level (see the header); `levelled` is off without `duo`, and when no level has a word
+  const pools = {};
+  const levelState = createLevelState(history);
+  if (duo && Array.isArray(duo.words) && !plan) {
+    const mine = new Set(duo.words.map((w) => w.id));
+    const prefer = (list) => { const own = list.filter((w) => mine.has(w.id)); return own.length >= DUO_MIN ? own : list; };
+    const sylCount = (p) => byId.get(p.a).syl.length;
+    const own = [...eligible.single, ...eligible.disyllable].filter((w) => mine.has(w.id));
+    pools[1] = { single: prefer(eligible.single), pair: usablePairs.filter((p) => sylCount(p) === 1) };
+    pools[2] = { disyllable: prefer(eligible.disyllable), pair: usablePairs.filter((p) => sylCount(p) > 1) };
+    if (own.length >= DUO_MIN) {
+      pools[3] = { single: own.filter((w) => w.syl.length === 1), disyllable: own.filter((w) => w.syl.length === 2) };
+    }
+    pools[4] = { sandhi: prefer(sandhiWords(words)) };
+  }
+  const available = [1, 2, 3, 4].filter((n) => pools[n] && Object.entries(pools[n]).some(([k, v]) => k !== 'pair' && v.length));
+  const levelled = available.length > 0;
+
+  function drawLevel() {
+    const open = levelState.open(available);
+    const newest = open[open.length - 1];
+    return open.length === 1 || rand() < NEWEST_SHARE ? newest : pickOne(open.slice(0, -1), rand);
+  }
+
+  function buckets(kind, all = eligible[kind]) {
     const list = statsList(tagState);
     const weak = weakSet(list);
-    const all = eligible[kind];
     if (kind === 'pair') {
       const isWeak = (p) => (/^(init|final)\./.test(p.kind) ? weak.has(p.kind)
         : toneTags(byId.get(p.a).syl).some((t) => weak.has(t)) || toneTags(byId.get(p.b).syl).some((t) => weak.has(t)));
       return { weak: all.filter(isWeak), lapse: all.filter((p) => lapse.has(p.a) || lapse.has(p.b)), random: all };
     }
+    const tagsOf = (w) => (kind === 'sandhi' ? [...itemTags(w), ...sandhiTags(w)] : [...itemTags(w)]);
     return {
-      weak: all.filter((w) => [...itemTags(w)].some((t) => weak.has(t))),
+      weak: all.filter((w) => tagsOf(w).some((t) => weak.has(t))),
       lapse: all.filter((w) => lapse.has(w.id)),
       random: all,
     };
   }
 
-  function drawKind() {
-    const kinds = Object.keys(MIX).filter((k) => eligible[k].length);
-    let x = rand() * kinds.reduce((a, k) => a + MIX[k], 0);
-    for (const k of kinds) { x -= MIX[k]; if (x < 0) return k; }
+  function drawKind(from) {
+    const kinds = Object.keys(from).filter((k) => from[k].length);
+    const share = (k) => MIX[k] ?? 1; // 'sandhi' is alone in its level
+    let x = rand() * kinds.reduce((a, k) => a + share(k), 0);
+    for (const k of kinds) { x -= share(k); if (x < 0) return k; }
     return kinds[kinds.length - 1] || null;
   }
 
   function draw() {
-    const kind = drawKind();
+    const level = levelled ? drawLevel() : null;
+    const from = level ? pools[level] : eligible;
+    const kind = drawKind(from);
     if (!kind) return null;
     const x = rand();
     const name = x < POOL.weak ? 'weak' : x < POOL.weak + POOL.lapse ? 'lapse' : 'random';
-    const b = buckets(kind);
+    const b = buckets(kind, from[kind]);
     let list = b[name].length ? b[name] : b.random; // an empty pool's share goes to the random pool
     const key = (e) => (kind === 'pair' ? e.a : e.id);
     if (list.length > 1) list = list.filter((e) => key(e) !== lastItem);
@@ -200,8 +331,10 @@ export function createToneBlock({
     let t;
     if (kind === 'pair') t = pairTrial(e, byId, rand);
     else if (kind === 'single') t = singleTrial(e);
+    else if (kind === 'sandhi') t = sandhiTrial(e, rand);
     else t = disyllableTrial(e, pool, rand);
     t.pool = name;
+    if (level) t.level = level;
     return t;
   }
 
@@ -211,7 +344,7 @@ export function createToneBlock({
   function voiceFor(t) {
     const have = Object.keys(t.word.tone_clips);
     const single = singleSet(statsList(tagState));
-    const tags = trialTags(t.word.syl, t.contrast, [], tested(t)).tags;
+    const tags = t.kind === 'sandhi' ? sandhiTags(t.word) : trialTags(t.word.syl, t.contrast, [], tested(t)).tags;
     if (tags.some((x) => single.has(x)) && have.includes(VOICE_SINGLE)) return VOICE_SINGLE;
     const min = Math.min(...have.map((v) => used.get(v) || 0));
     return pickOne(have.filter((v) => (used.get(v) || 0) === min), rand);
@@ -256,32 +389,44 @@ export function createToneBlock({
     let wrong = [];
     if (!correct) {
       if (t.kind === 'pair') wrong = [t.syl_index || 0];
-      else wrong = t.word.syl.map((x, i) => i).filter((i) => normTone(t.options[choice].syl[i].t) !== normTone(t.word.syl[i].t));
+      else {
+        const truth = t.kind === 'sandhi' ? t.word.spoken_syl : t.word.syl;
+        wrong = truth.map((x, i) => i).filter((i) => normTone(t.options[choice].syl[i].t) !== normTone(truth[i].t));
+      }
     }
-    const { tags, fail_tags } = trialTags(t.word.syl, t.contrast, wrong, tested(t));
+    // a sandhi trial is evidence for its rule only, never for a tone.single / tone.pair tag
+    const { tags, fail_tags } = t.kind === 'sandhi'
+      ? { tags: sandhiTags(t.word), fail_tags: correct ? [] : sandhiTags(t.word) }
+      : trialTags(t.word.syl, t.contrast, wrong, tested(t));
     const ts = now();
     const payload = {
       context, item_id: t.item_id, kind: t.kind, contrast: t.contrast, voice: t.voice,
       options: t.options.map((o) => o.label), choice: t.options[choice] ? t.options[choice].label : null,
       correct, wrong_syllables: wrong, tags, fail_tags, rt_ms: Math.max(0, Math.round(rtMs)),
+      ...(t.level ? { level: t.level } : {}),
     };
     const event = { id: uuidv7(ts, rand), device, ts, type: 'tone_trial', payload };
     pending.push(event);
     applyTrial(tagState, payload, ts);
+    levelState.apply(payload);
     if (correct) right++;
-    const groups = t.kind === 'pair' ? [] : tags.filter((x) => x.startsWith(t.kind === 'single' ? 'tone.single.' : 'tone.pair.'));
+    const prefix = { single: 'tone.single.', disyllable: 'tone.pair.', sandhi: 'tone.sandhi.' }[t.kind];
+    const groups = prefix ? tags.filter((x) => x.startsWith(prefix)) : [];
     for (const g of groups) {
       const r = byPair.get(g) || { tag: g, correct: 0, n: 0 };
       r.n++; if (correct) r.correct++;
       byPair.set(g, r);
     }
-    const playlist = correct ? [] : [t.clip, pickedClip(t, choice, wrong), t.clip].filter(Boolean);
+    // a sandhi option has no word to play for comparison: the word is heard twice
+    const picked = correct || t.kind === 'sandhi' ? null : pickedClip(t, choice, wrong);
+    const playlist = correct ? [] : [t.clip, picked, t.clip].filter(Boolean);
     return { correct, wrong_syllables: wrong, playlist, event };
   }
 
   return {
     next, answer,
     current: () => cur,
+    levels: () => (levelled ? { open: levelState.open(available), current: (cur && cur.level) || null } : null),
     done: () => timeUp() || (!!plan && planAt >= plan.length && !cur),
     drain: () => pending.splice(0),
     summary: () => ({ n: n - (cur ? 1 : 0), correct: right, msLeft: Math.max(0, start + minutes * 60000 - now()) }),

@@ -5,21 +5,29 @@
 //   spentTodaySec(rows, introEvents) -> seconds: sum of capped dur_ms of review rows + introduce events
 //   perTypeSeconds(reviews, events?) -> {L0,L1,probable,L2,L3,L4,R}   medians (of CAPPED dur_ms) once >= 50 samples
 //   The stored dur_ms is raw (idle time included); only budget/median uses are capped (idle time must not eat the budget).
-//   newCandidates(items, cards, version?=items.length, runway?=null, limit?=Infinity, have?=ids of items with a card)
+//   newCandidates(items, cards, version?=items.length, runway?=null, limit?=Infinity, have?=ids of items with a card,
+//        duo?=null)   S12: with duo.only, a word outside duo.words is not offered (pasted words, corrections and
+//        grammar items still are), and the duo words outside the runway follow it in list order
 //        -> item[]   first the pasted words
 //        (gemini_named), then correction items (S8), then seed_hint 'top', then the
 //        runway order ({items:[{id, day}]}, list order), then the S4 fallback for everything outside the runway.
 //        The sorted order is cached on the `items` array: status and cards are read on every call, but the sort keys
 //        (seed_hint, source, hsk_new, freq_rank, hsk_order) must not change unless `version` or the `runway` object does.
-//   probableCandidates(items, cards, limit?=Infinity, have?) -> item[]  status 'probable', with audio and no card, by freq_rank
-//        (lane iii); that order is cached on `items` (freq_rank and id must not change)
+//   probableCandidates(items, cards, limit?=Infinity, have?, duo?=null) -> item[]  status 'probable', with audio and no card,
+//        by freq_rank (lane iii); that order is cached on `items` (freq_rank and id must not change). With duo.only, only
+//        words in duo.words and pasted words (gemini_named), filtered before the limit; the id set is cached per duo object.
 //   DEFAULT_RATES {pLapse:0.10, pFail:0.30};  missRates(reviews, now) -> {pLapse, pFail}  over the last 30 days, each
 //        once >= 50 samples: pLapse = Again share of reviews of review-state cards; pFail = Hard/Again share of
 //        first ratings of probables
 //   Reserves (expected cost of the steps a miss adds): every due card + pLapse * relearning steps * L1 seconds; every
 //        probable costs probable + pFail * learning steps * L1 seconds. dueSec includes the reserve.
 //   planDay({dueQueue, buried, newCandidates, probableCandidates, unlockCandidates, settings,
-//            spentTodaySec, introducedToday, probedToday, secs, rates?, pendingSec?=0, now}) ->
+//            spentTodaySec, introducedToday, probedToday, secs, rates?, pendingSec?=0, newFirst?=false,
+//            keepUnlock?=null, now}) ->
+//     keepUnlock {kind:'R'|'rung' (L2/L3), n}: before the unlock lane is filled in list order, up to n candidates of
+//     that kind get their slot and seconds (same caps), so the kind listed last cannot starve. picks.unlock keeps the
+//     list order.
+//     newFirst (S12, words ranked weakest): the new_more lane fills before the unlock lane.
 //     {lanes:{due,new_floor,probable,unlock,new_more} (counts), picks:{same keys -> arrays},
 //      backlog, estMinutes, dueSec, plannedSec, remainingSec}
 //     unlockCandidates (lane iv, design 8.1): {type:'L2'|'L3'|'L4'|'R', ...}, taken in order. At most UNLOCK_MAX = 15
@@ -99,9 +107,12 @@ export function missRates(reviews = [], now = 0) {
 
 const orders = new WeakMap(); // items array -> {version, list}: every item of it, in new-item order
 
-function newOrder(items, version, runway) {
+function newOrder(items, version, runway, duo) {
   const hit = orders.get(items);
-  if (hit && hit.version === version && hit.runway === runway) return hit.list;
+  if (hit && hit.version === version && hit.runway === runway && hit.duo === duo) return hit.list;
+  const only = duo && duo.only ? new Map((duo.words || []).map((w, k) => [w.id, k])) : null;
+  const inDuo = (i) => (only ? only.get(i.id) ?? only.size : 0);
+  const offered = (i) => !only || only.has(i.id) || i.gemini_named || isCorrection(i) || i.kind === 'grammar';
   const pos = new Map(((runway && runway.items) || []).map((r, k) => [r.id, k]));
   const at = (i) => pos.get(i.id) ?? pos.size;
   const rank = (i) => (i.source === 'mined' || i.source === 'gemini' ? 0 : 1);
@@ -113,10 +124,12 @@ function newOrder(items, version, runway) {
   const num = (v) => (v == null ? Infinity : v);
   const list = items
     .map((i, n) => ({ i, n }))
-    .sort((a, b) => lead(a.i) - lead(b.i) || top(a.i) - top(b.i) || at(a.i) - at(b.i) || rank(a.i) - rank(b.i) || num(a.i.hsk_new) - num(b.i.hsk_new)
+    .filter((x) => offered(x.i))
+    .sort((a, b) => lead(a.i) - lead(b.i) || top(a.i) - top(b.i) || at(a.i) - at(b.i) || inDuo(a.i) - inDuo(b.i)
+      || rank(a.i) - rank(b.i) || num(a.i.hsk_new) - num(b.i.hsk_new)
       || num(a.i.freq_rank) - num(b.i.freq_rank) || num(a.i.hsk_order) - num(b.i.hsk_order) || a.n - b.n)
     .map((x) => x.i);
-  orders.set(items, { version, runway, list });
+  orders.set(items, { version, runway, duo, list });
   return list;
 }
 
@@ -132,16 +145,24 @@ function firstMatches(list, limit, match) {
   return out;
 }
 
-export function newCandidates(items, cards, version = items.length, runway = null, limit = Infinity, have = studied(cards)) {
+export function newCandidates(items, cards, version = items.length, runway = null, limit = Infinity, have = studied(cards), duo = null) {
   // a correction item's audio is its sentence (session.start suspends one without a playable sentence)
-  return firstMatches(newOrder(items, version, runway), limit, (i) => !have.has(i.id)
+  return firstMatches(newOrder(items, version, runway, duo), limit, (i) => !have.has(i.id)
     && (i.status == null || i.status === 'active')
     && (isCorrection(i) || (i.clip_ok === true && i.clips && i.clips.v1 && i.kind === 'word')));
 }
 
 const probOrders = new WeakMap(); // items array -> {length, list}: every item of it, by freq_rank then id
 
-export function probableCandidates(items, cards, limit = Infinity, have = studied(cards)) {
+const duoSets = new WeakMap(); // duo object -> Set of its item ids
+function duoIds(duo) {
+  let set = duoSets.get(duo);
+  if (!set) duoSets.set(duo, set = new Set((duo.words || []).map((w) => w.id)));
+  return set;
+}
+
+export function probableCandidates(items, cards, limit = Infinity, have = studied(cards), duo = null) {
+  const only = duo && duo.only ? duoIds(duo) : null;
   let hit = probOrders.get(items);
   if (!hit || hit.length !== items.length) {
     const num = (v) => (v == null ? Infinity : v);
@@ -149,13 +170,14 @@ export function probableCandidates(items, cards, limit = Infinity, have = studie
     probOrders.set(items, hit = { length: items.length, list });
   }
   return firstMatches(hit.list, limit,
-    (i) => i.status === 'probable' && !have.has(i.id) && i.clip_ok === true && i.clips && i.clips.v1);
+    (i) => i.status === 'probable' && !have.has(i.id) && i.clip_ok === true && i.clips && i.clips.v1
+      && (!only || only.has(i.id) || i.gemini_named));
 }
 
 export function planDay({
   dueQueue = [], buried = [], newCandidates: newC = [], probableCandidates = [], unlockCandidates = [],
   settings = {}, spentTodaySec = 0, introducedToday = 0, probedToday = 0, secs = DEFAULT_SECONDS, rates = DEFAULT_RATES,
-  pendingSec = 0, unlockedToday = 0, readToday = 0, l4Today = 0, now,
+  pendingSec = 0, unlockedToday = 0, readToday = 0, l4Today = 0, newFirst = false, keepUnlock = null, now,
 }) {
   void buried; // buried siblings never count: they are simply not in dueQueue
   const S = { ...DEFAULT_SECONDS, ...secs };
@@ -194,21 +216,38 @@ export function planDay({
     const probeCost = S.probable + R.pFail * LEARNING_STEPS.length * S.L1;
     take(probableCandidates, Math.max(0, st.probable_per_day - probedToday), probeCost, picks.probable);
   }
+  const fillNew = () => {
+    if (zero) return;
+    const more = Math.max(0, st.new_per_day - introducedToday - picks.new_floor.length);
+    take(newC, more, newCost, picks.new_more, used);
+  };
+  if (newFirst) fillNew();
   const room = { L4: L4_MAX - l4Today, R: READ_MAX - readToday };
   const readCost = S.R * (1 + LEARNING_STEPS.length);
   const taken = new Set(); // one card per item a day
-  for (const c of unlockCandidates) {
-    if (picks.unlock.length >= UNLOCK_MAX - unlockedToday) break;
-    if ((c.type in room && room[c.type] <= 0) || taken.has(c.item_id) || (zero && c.fresh)) continue;
+  const given = new Set();
+  const give = (c) => {
+    if (given.has(c) || given.size >= UNLOCK_MAX - unlockedToday) return false;
+    if ((c.type in room && room[c.type] <= 0) || taken.has(c.item_id) || (zero && c.fresh)) return false;
     const cost = c.type === 'R' ? readCost : UNLOCK_SEC;
-    if (cost > left + 1e-9) continue;
-    picks.unlock.push(c); left -= cost; planned += cost;
+    if (cost > left + 1e-9) return false;
+    given.add(c); left -= cost; planned += cost;
     if (c.item_id !== undefined) taken.add(c.item_id);
     if (c.type in room) room[c.type]--;
+    return true;
+  };
+  if (keepUnlock) {
+    const kind = (c) => (c.type === 'R' ? 'R' : c.type === 'L2' || c.type === 'L3' ? 'rung' : null);
+    // Tight days: the kind ranked first gets one card before the reserved ones, unless unlocks were already given today.
+    const kept = unlockCandidates.filter((c) => kind(c) === keepUnlock.kind);
+    const firsts = unlockCandidates.filter((c) => kind(c) && kind(c) !== keepUnlock.kind);
+    const both = new Set(firsts.map((c) => c.item_id));
+    kept.sort((a, b) => both.has(a.item_id) - both.has(b.item_id)); // stable: items without a rival candidate first
+    if (keepUnlock.n > 0 && !unlockedToday) firsts.some(give);
+    for (let n = keepUnlock.n; n > 0 && kept.some(give);) n--;
   }
-  if (!zero) {
-    const more = Math.max(0, st.new_per_day - introducedToday - picks.new_floor.length);
-    take(newC, more, newCost, picks.new_more, used);
-  }
+  for (const c of unlockCandidates) give(c);
+  picks.unlock = unlockCandidates.filter((c) => given.has(c));
+  if (!newFirst) fillNew();
   return result(false, planned);
 }

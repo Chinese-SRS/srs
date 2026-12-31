@@ -7,6 +7,10 @@
 // refreshed and snapshotted for the laptop at session load, after a tone block and after placement.
 // S11: Home offers the Sunday listening probe and the 14-day transfer check (probe.js: one event each, no FSRS
 // writes); Stats is the dashboard (dashboard.js); Settings -> Log HSK mock.
+// S12: Home shows the Duolingo counts and, at most weekly, a ranking mismatch note; Settings -> "What feels weakest?"
+// (event `weak_rank`, sets the tone minutes); tone levels and the L4 "Which tones do you HEAR?" screen; the tone-pair
+// grid on the tone end screen and Stats. Settings are read (and checked) at boot and again after a restore; Save writes
+// only what he changed on that screen.
 // No innerHTML, textContent only. Sync runs after the tap that triggers it, never before player.play().
 // iOS audio rule: the first clip of a session plays synchronously inside the Start tap (the session is already loaded
 // when Home shows), and the next card's clip starts inside the grade tap before the write promise is awaited.
@@ -21,7 +25,9 @@ import { unlock, BadPassphrase } from './crypt.js';
 import { createGitHub } from './github.js';
 import { drainErrorText } from './outbox.js';
 import { loadKeystore, forget, isConfigured } from './keystore.js';
-import { createSyncer, saveTarget, syncStatus, exportAll, requestPersist, storageEstimate, coachBanners } from './sync.js';
+import {
+  createSyncer, saveTarget, syncStatus, exportAll, requestPersist, storageEstimate, coachBanners, validSetting, staleToneMin,
+} from './sync.js';
 import { createToneBlock, toneWords, playableWords, lapsePool } from './tone_block.js';
 import { refreshTagStats, snapshotTagStats } from './tags.js';
 import { privacyHits, lexiconOf, isCorrection } from './intake.js';
@@ -29,12 +35,15 @@ import { savePaste, listPastes, purgePaste, topMistakes, findDuplicate, correcti
 import { mature } from './ladder.js';
 import { createPartA, buildPartB, buildPartC, seedFromPlacement, studiedIds } from './placement.js';
 import { foldStatus, applyStatus } from './fold.js';
-import { computeDashboard, planLines } from './dashboard.js';
+import {
+  computeDashboard, planLines, toneGrid, weakMismatch, noteDue, duoCounts, weakRank, toneMinFor, WEAK_KEYS,
+  TONE_MINUTES,
+} from './dashboard.js';
 import { probeOffer, transferOffer, checkEvent, mockPayload } from './probe.js';
 
 const APP_VER = 'S7-dev';
 const DB_NAME = 'mandarin_srs';
-const DEFAULTS = { new_per_day: 15, budget_min: 60, /* James 12-24: 15 new words a day; sim says ~55-60 min */ zero_new_weekday: null, probable_per_day: 15, tone_colors: true, fuzz: true, tone_min: 5, cloze_input: 'pick' };
+const DEFAULTS = { new_per_day: 15, budget_min: 60, /* James 12-24: 15 new words a day; sim says ~55-60 min */ zero_new_weekday: null, probable_per_day: 15, tone_colors: true, fuzz: true, tone_min: TONE_MINUTES[0], cloze_input: 'pick', weak_rank: WEAK_KEYS };
 const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const root = document.getElementById('app');
 
@@ -43,7 +52,7 @@ const clock = parseClock(new URLSearchParams(location.search).get('clock'), loca
 const now = () => Date.now() + clock.offset;
 
 // ---- state ----
-const ui = { view: 'home', typed: '', revealed: false, pre: null, err: null, msg: null, home: null, summary: null, seed: null, loading: true, fatal: null, sync: null, syncMsg: '', saved: null, storage: null, s6: null, tone: null, place: null, paste: null, pastes: null, stats: null, dash: null, weekly: null, offers: {}, offersDay: null, check: null };
+const ui = { view: 'home', typed: '', revealed: false, pre: null, err: null, msg: null, home: null, summary: null, seed: null, loading: true, fatal: null, sync: null, syncMsg: '', saved: null, storage: null, s6: null, tone: null, place: null, paste: null, pastes: null, stats: null, dash: null, weekly: null, offers: {}, offersDay: null, check: null, saving: false };
 let store, session, audio, player, settings, device, syncer;
 let audioPacks = ''; // names of the packs the current PackAudio was built from
 let schedParams = ''; // the sched.params the scheduler was last initialised with
@@ -173,7 +182,22 @@ async function loadS6(stats) {
   ui.s6.audible = playableWords(ui.s6.items, has);
   ui.s6.audiblePartners = playableWords(ui.s6.partnerWords, has);
   ui.s6.toneReady = toneWords(ui.s6.audible).length > 0;
+  await loadDuo(cards, reviews);
   await loadOffers(cards, reviews, intro, has);
+}
+
+// S12: the tone levels' inputs, the Duolingo line and the weekly ranking note
+async function loadDuo(cards, reviews) {
+  const [duo, trials, shown] = await Promise.all([
+    store.getMeta('duo'), store.eventsByType('tone_trial'), store.getMeta('weak_note'),
+  ]);
+  ui.s6.duo = duo;
+  ui.s6.trials = trials;
+  ui.s6.duoCounts = duoCounts(duo, cards, now());
+  const today = dayKey(now());
+  const note = weakMismatch({ now: now(), rank: settings.weak_rank, reviews, events: trials });
+  ui.s6.weakNote = note && noteDue(shown && shown.day, today) ? note : null;
+  if (ui.s6.weakNote && !(shown && shown.day === today)) await store.setMeta('weak_note', { day: today });
 }
 
 // read ahead like the tone block, so the check's Start tap stays synchronous
@@ -232,6 +256,15 @@ async function seedIfEmpty() {
   }
 }
 
+async function loadSettings() {
+  const saved = (await store.getMeta('settings_user')) || {};
+  if (staleToneMin(saved.tone_min, await store.eventsByType('settings'))) delete saved.tone_min;
+  for (const key of Object.keys(DEFAULTS)) if (key in saved && !validSetting(key, saved[key])) delete saved[key];
+  settings = Object.assign({}, DEFAULTS, saved);
+  settings.weak_rank = weakRank(settings.weak_rank);
+  if (saved.tone_min === undefined) settings.tone_min = TONE_MINUTES[settings.weak_rank.indexOf('tones')];
+}
+
 async function boot() {
   try {
     store = new IdbStore({ name: DB_NAME });
@@ -241,7 +274,7 @@ async function boot() {
       device = 'dev-' + crypto.randomUUID().slice(0, 8);
       await store.setMeta('device', device);
     }
-    settings = Object.assign({}, DEFAULTS, (await store.getMeta('settings_user')) || {});
+    await loadSettings();
     await initScheduler(true);
     player = new Player(document.getElementById('player'));
     await seedIfEmpty();
@@ -279,7 +312,12 @@ async function syncNow({ pull = true } = {}) {
     await Promise.allSettled([...pending]);
     res = await syncer.run({ pull });
     const got = res.pull;
-    if (got && (got.bundles || got.packs || got.reviews)) {
+    if (got && got.restored) { // before the next session is built
+      const fuzz = settings.fuzz;
+      await loadSettings();
+      if (settings.fuzz !== fuzz) await initScheduler(true);
+    }
+    if (got && (got.bundles || got.packs || got.reviews || got.restored)) {
       if (got.bundles && (await store.getMeta('bundle_items'))) { await store.setMeta('seed', null); ui.seed = null; }
       await refreshSession();
     }
@@ -514,7 +552,7 @@ function startTone() {
   const d = ui.s6;
   const block = createToneBlock({
     words: d.audible, partnerWords: d.audiblePartners, pairs: d.pairs, stats: d.stats, lapse: d.lapse,
-    now, minutes: settings.tone_min, device,
+    now, minutes: settings.tone_min, device, duo: d.duo, history: d.trials,
   });
   const trial = block.next();
   if (!trial) { ui.msg = 'No tone audio yet.'; ui.view = 'home'; render(); return; }
@@ -544,7 +582,9 @@ function onToneAnswer(i) {
   t.picked = i;
   countTrial();
   render();
-  if (t.res.correct) {
+  if (t.res.correct && t.trial.kind === 'sandhi') {
+    ding(); // no auto-advance: the written / spoken reveal stays until Next
+  } else if (t.res.correct) {
     ding();
     const n = t.trial.n;
     setTimeout(() => { if (ui.tone === t && t.trial.n === n) toneAdvance(); }, 350);
@@ -560,7 +600,15 @@ async function finishTone() {
   render();
   unsaved = 0;
   await flushTrials();
-  try { await updateTagStats(); } catch (e) { fail(e); }
+  try {
+    await updateTagStats();
+    const trials = await store.eventsByType('tone_trial');
+    t.grid = toneGrid(trials, now());
+    if (ui.s6) ui.s6.trials = trials; // the next block sees the levels this one opened
+    if (ui.tone === t && ui.view === 'tone') render();
+  } catch (e) {
+    fail(e);
+  }
   syncSoon({ pull: false });
 }
 
@@ -586,7 +634,47 @@ function trialOptions(trial, picked, onPick) {
   return box;
 }
 
-const tagName = (tag) => tag.replace('tone.pair.', '').replace('tone.single.', 'tone ');
+const tagName = (tag) => tag.replace('tone.pair.', '').replace('tone.single.', 'tone ').replace('tone.sandhi.', 'change ');
+
+const pairName = (c) => `${c.pair} ${Math.round(c.rate * 100)}% (${c.n})`;
+
+// first tone down, second tone across; accuracy and n
+function toneGridBox(grid) {
+  const box = el('div');
+  const table = el('table', 'grid');
+  const seconds = [1, 2, 3, 4, 0];
+  const head = el('tr');
+  head.appendChild(el('th', null, '1st \\ 2nd'));
+  for (const y of seconds) head.appendChild(el('th', null, String(y)));
+  table.appendChild(head);
+  for (const x of [1, 2, 3, 4]) {
+    const row = el('tr');
+    row.appendChild(el('th', null, String(x)));
+    for (const y of seconds) {
+      const c = grid.cells[`${x}-${y}`];
+      const td = el('td', null, c ? `${Math.round(c.rate * 100)}%` : '\u2013');
+      if (c) td.appendChild(el('span', 'muted', `n ${c.n}`));
+      row.appendChild(td);
+    }
+    table.appendChild(row);
+  }
+  box.appendChild(table);
+  box.appendChild(el('p', 'muted', grid.weakest.length ? `Weakest: ${grid.weakest.map(pairName).join(', ')}` : 'No weak pair yet.'));
+  return box;
+}
+
+// L4 after the answer: what is written against what was heard
+function sandhiReveal(word) {
+  const box = el('div', 'word');
+  box.appendChild(el('p', 'hanzi', word.hanzi));
+  for (const [label, syl] of [['Written', word.syl], ['Spoken', word.spoken_syl]]) {
+    const line = el('div', 'field');
+    line.appendChild(el('span', null, label));
+    line.appendChild(pinyinSpans(syl));
+    box.appendChild(line);
+  }
+  return box;
+}
 
 function accuracyTable(rows) {
   const box = el('div', 'acc muted');
@@ -602,6 +690,7 @@ function viewTone() {
     const pct = t.done.n ? Math.round((t.done.correct / t.done.n) * 100) : 0;
     f.appendChild(el('div', 'big-stat', `${t.done.n} trials \u00b7 ${pct}%`));
     f.appendChild(accuracyTable(t.done.accuracy));
+    if (t.grid) f.appendChild(panel('Tone pairs (28 d)', toneGridBox(t.grid)));
     const sticky = failBanner();
     if (sticky) f.appendChild(sticky);
     f.appendChild(btn('Home', 'primary big', goHome));
@@ -609,10 +698,14 @@ function viewTone() {
   }
   const left = Math.ceil(t.block.summary().msLeft / 1000);
   f.appendChild(el('div', 'muted', `${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')} left \u00b7 ${t.block.summary().correct}/${t.block.summary().n} right`));
+  if (t.trial.level) f.appendChild(el('div', 'muted', `Level ${t.trial.level}`));
+  const sandhi = t.trial.kind === 'sandhi';
+  if (sandhi) f.appendChild(el('h2', null, 'Which tones do you HEAR?'));
   f.appendChild(el('div', 'listen', '\u266a'));
   f.appendChild(btn('Replay', null, () => playClip(t.trial.clip)));
   f.appendChild(trialOptions(t.trial, t.picked, onToneAnswer));
-  if (t.res && !t.res.correct) f.appendChild(btn('Next', 'primary big', toneAdvance));
+  if (sandhi && t.res) f.appendChild(sandhiReveal(t.trial.word));
+  if (t.res && (sandhi || !t.res.correct)) f.appendChild(btn('Next', 'primary big', toneAdvance));
   f.appendChild(accuracyTable(t.block.accuracy()));
   f.appendChild(btn('Stop', null, finishTone));
   return f;
@@ -1036,6 +1129,7 @@ async function openStats() {
     ]);
     const coach = head || health ? { ...head, ...health } : null;
     ui.dash = computeDashboard({ now: now(), settings, items, cards, reviews, events, coach });
+    ui.grid = toneGrid(events, now());
     ui.weekly = weekly;
   } catch (e) {
     fail(e);
@@ -1126,6 +1220,7 @@ function dashboardPanels(d) {
 function viewStats() {
   const f = document.createDocumentFragment();
   f.appendChild(el('h1', null, 'Stats'));
+  if (ui.grid) f.appendChild(panel('Tone pairs (28 d)', toneGridBox(ui.grid)));
   if (ui.dash) for (const p of dashboardPanels(ui.dash)) f.appendChild(p);
   const list = ui.stats || [];
   f.appendChild(el('div', 'muted', `mature: ${ui.mature || 0}`));
@@ -1164,6 +1259,16 @@ function viewHome() {
     const checks = session.plan().lanes.probable; // probable checks on offer today
     f.appendChild(el('div', 'status', `Due ${h.due} (~${Math.round(h.dueMinutes)} min) \u00b7 New ${h.newToday}${checks ? ` \u00b7 Check ${checks}` : ''} \u00b7 Unsynced ${h.unsynced}`));
     if (h.backlog) f.appendChild(el('div', 'note', 'Backlog mode: only due cards today, no new items.'));
+  }
+  const duo = ui.s6 && ui.s6.duoCounts;
+  if (duo) {
+    f.appendChild(el('div', 'status', `Duolingo: ${duo.words} words, ${duo.practice} in practice, ${duo.solid} solid`));
+    f.appendChild(el('div', 'muted', `New from Duolingo today: ${duo.fresh}`));
+  }
+  const weak = ui.s6 && ui.s6.weakNote;
+  if (weak) {
+    f.appendChild(el('div', 'note', `You ranked ${weak.first} weakest, but the last 14 days point to ${weak.worst}: `
+      + `${Math.round(weak.rate * 100)}% missed against ${Math.round(weak.firstRate * 100)}%. Change it in Settings.`));
   }
   if (ui.sync) f.appendChild(syncBlock(ui.sync));
   for (const text of coachBanners(ui.sync && ui.sync.coach)) f.appendChild(el('div', 'note', text));
@@ -1785,6 +1890,8 @@ function field(label, input) {
   return d;
 }
 
+const WEAK_LABEL = { tones: 'Tones', words: 'Words', listening: 'Listening', reading: 'Reading' };
+
 function viewSettings() {
   const f = document.createDocumentFragment();
   f.appendChild(el('h1', null, 'Settings'));
@@ -1797,9 +1904,10 @@ function viewSettings() {
     i.value = String(v);
     return i;
   };
+  const drawn = structuredClone(settings); // what this screen shows: Save compares with it, not with later values
   const newPer = num(settings.new_per_day, 0, 50);
   const budget = num(settings.budget_min, 5, 240);
-  const toneMin = num(settings.tone_min, 3, 10);
+  const toneMin = num(settings.tone_min, 3, 12);
   const zero = el('select');
   const opts = [['', 'none']].concat(DAYS.map((d, i) => [String(i), d]));
   for (const [v, t] of opts) {
@@ -1828,23 +1936,48 @@ function viewSettings() {
   f.appendChild(field('Cloze input', clozeSel));
   f.appendChild(field('Tone colours', tone));
   f.appendChild(field('Fuzz (dev only)', fuzz));
+  // S12: redrawn in place, so the other fields keep what he typed
+  let rank = weakRank(settings.weak_rank).slice();
+  const rankBox = el('div');
+  const drawRank = () => {
+    rankBox.replaceChildren(...rank.map((key, i) => {
+      const line = el('div', 'field');
+      line.appendChild(el('span', null, `${i + 1}. ${WEAK_LABEL[key]}`));
+      const up = btn('Up', null, () => {
+        [rank[i - 1], rank[i]] = [rank[i], rank[i - 1]];
+        drawRank();
+      });
+      up.disabled = i === 0;
+      line.appendChild(up);
+      return line;
+    }));
+  };
+  drawRank();
+  f.appendChild(el('h2', null, 'What feels weakest?'));
+  f.appendChild(rankBox);
   const stack = el('div', 'stack');
   stack.appendChild(btn('Save', 'primary big', async () => {
+    if (ui.saving) return; // a second tap before the first has settled
+    ui.saving = true;
     const next = {
-      new_per_day: clampInt(newPer.value, 0, 50, settings.new_per_day), // C7: clamp, never fall back on 0
-      budget_min: clampInt(budget.value, 5, 240, settings.budget_min),
+      new_per_day: clampInt(newPer.value, 0, 50, drawn.new_per_day), // C7: clamp, never fall back on 0
+      budget_min: clampInt(budget.value, 5, 240, drawn.budget_min),
       zero_new_weekday: zero.value === '' ? null : Number(zero.value),
-      probable_per_day: settings.probable_per_day,
       tone_colors: tone.checked,
-      tone_min: clampInt(toneMin.value, 3, 10, settings.tone_min),
+      tone_min: toneMinFor(weakRank(drawn.weak_rank), rank, drawn.tone_min,
+        clampInt(toneMin.value, 3, 12, drawn.tone_min)),
       fuzz: fuzz.checked,
       cloze_input: clozeSel.value,
+      weak_rank: rank.slice(),
     };
+    for (const key of Object.keys(next)) if (JSON.stringify(next[key]) === JSON.stringify(drawn[key])) delete next[key];
     try {
       await saveSettings(next);
       await goHome();
     } catch (e) {
       fail(e);
+    } finally {
+      ui.saving = false;
     }
   }));
   stack.appendChild(btn('Back', 'big', goHome));
@@ -1867,9 +2000,10 @@ async function saveSettings(next) {
     if (JSON.stringify(next[key]) === JSON.stringify(settings[key])) continue;
     await store.appendEvent({ id: uuidv7(ts, Math.random), device, ts, type: 'settings', payload: { key, value: next[key] } });
   }
-  const fuzzChanged = next.fuzz !== settings.fuzz;
+  const fuzzChanged = 'fuzz' in next && next.fuzz !== settings.fuzz;
   settings = Object.assign({}, settings, next);
-  await store.setMeta('settings_user', settings);
+  // only chosen values are stored: a default stays free to change, and a restore can still fill it
+  await store.setMeta('settings_user', Object.assign({}, await store.getMeta('settings_user'), next));
   if (fuzzChanged) await initScheduler(true);
   await makeSession();
 }

@@ -30,6 +30,9 @@
 //        Right = Good (Hard after an aid), wrong = Again. An L2 pick also writes a `tone_trial` (context 'l2') with the
 //        rating. current(): L2 {options:{options, answer}}, L3 {cloze:{hidden, target, typed, options, masked}}, L4
 //        {production:{prompt, models}}; after answer(): {correct, picked}. Only L3 plays on arrival.
+//   S12: meta `duo` is read at start() (budget.newCandidates). settings.weak_rank (when given): 'listening' above
+//        'reading' puts the rung unlocks before the New R cards; 'words' first fills due + new before any unlock.
+//        The kind listed second still gets 2 of the day's unlock slots (R, or L2/L3). `duo` also limits the probables.
 //   Lane iv: a rung unlocks (lane 'unlock') when budget and caps allow. Its `unlock` event and card are written with the
 //        first rating. New R cards share the lane. An item reviewed or introduced today unlocks nothing.
 //        A rebuilt '@vN' card (New, from a laptop delta) waits in the same lane and counts against the same caps.
@@ -117,6 +120,7 @@ export function createSession({
   let rates; // lapse / probable-fail shares for the budget reserve
   let allItems = [];
   let runway = null;
+  let duo = null;
   let sentences = new Map(); // item_id -> sentence rows
   const flagged = new Set(); // sentence ids
   const history = new Map(); // item_id -> sentence_id|null of each real review, oldest first
@@ -131,7 +135,7 @@ export function createSession({
   let cur = { mode: 'done', card: null, item: null, lane: null, clips: null };
   const tally = { reviews: 0, pass: 0, ms: 0, pending: 0, failed: 0, skew: 0 };
 
-  const dayRec = (k) => { let r = ledger.get(k); if (!r) { r = { spent: 0, intro: 0, probed: 0, unlocked: 0, read: 0, l4: new Set(), seen: new Set() }; ledger.set(k, r); } return r; };
+  const dayRec = (k) => { let r = ledger.get(k); if (!r) { r = { spent: 0, intro: 0, probed: 0, unlocked: 0, read: 0, rungs: 0, l4: new Set(), seen: new Set() }; ledger.set(k, r); } return r; };
   // effective scheduling time of a card: never at or before its own state_t (clock moved backwards)
   function effTime(card) {
     const t = now();
@@ -288,6 +292,8 @@ export function createSession({
     }
     // Planner check: rank (see entry), then frequency, then id; R cards are their own list
     const order = (x, y) => x.rank - y.rank || x.freq - y.freq || (x.id < y.id ? -1 : 1);
+    const rank = st.weak_rank;
+    if (rank && rank.indexOf('listening') < rank.indexOf('reading')) return [...ups.sort(order), ...reads.sort(order)];
     return [...reads.sort(order), ...ups.sort(order)];
   }
 
@@ -312,6 +318,14 @@ export function createSession({
     };
   }
 
+  // the unlock kind the ranking puts second still gets 2 of the day's slots (S12 P5)
+  function keepUnlock(today) {
+    const rank = st.weak_rank;
+    if (!rank) return null;
+    const reading = rank.indexOf('listening') < rank.indexOf('reading');
+    return { kind: reading ? 'R' : 'rung', n: 2 - (reading ? today.read : today.rungs) };
+  }
+
   function recompute() {
     const t = now();
     const today = dayRec(dayKey(t)); // a 04:00 rollover mid-session lands on a fresh entry (A2)
@@ -319,8 +333,10 @@ export function createSession({
     ({ queue, buried, waiting } = live);
     planned = planDay({
       dueQueue: queue, buried,
-      newCandidates: newCandidates(allItems, cards, allItems.length, runway, st.new_per_day, started),
-      probableCandidates: probableCandidates(allItems, cards, st.probable_per_day, started),
+      newCandidates: newCandidates(allItems, cards, allItems.length, runway, st.new_per_day, started, duo),
+      newFirst: !!st.weak_rank && st.weak_rank[0] === 'words',
+      probableCandidates: probableCandidates(allItems, cards, st.probable_per_day, started, duo),
+      keepUnlock: keepUnlock(today),
       unlockCandidates: unlockCandidates(today),
       unlockedToday: today.unlocked + today.read, readToday: today.read, l4Today: live.l4Today,
       settings: st, spentTodaySec: today.spent, introducedToday: today.intro, probedToday: today.probed, secs, rates,
@@ -413,7 +429,9 @@ export function createSession({
     const owed = owedL0();
     if (owed) return showCard(owed);
     const { picks } = planned;
-    const pick = [...picks.new_floor, ...picks.probable, ...picks.unlock, ...picks.new_more][0];
+    const wordsFirst = !!st.weak_rank && st.weak_rank[0] === 'words';
+    const pick = [...picks.new_floor, ...picks.probable,
+      ...(wordsFirst ? [...picks.new_more, ...picks.unlock] : [...picks.unlock, ...picks.new_more])][0];
     if (pick && pick.item_id) return showUnlock(pick, t);
     if (pick) {
       const stub = {
@@ -472,6 +490,7 @@ export function createSession({
     drills = allItems.filter((i) => i.kind === 'grammar');
     for (const g of drills) stale(g.id); // a tag drill has no card before its first L3
     runway = storedRunway;
+    duo = await store.getMeta('duo');
     sentences = bySentenceItem(sentenceList);
     flagged.clear(); history.clear(); introHeard.clear();
     for (const e of flagEvents) if (e.payload && e.payload.sentence_id) flagged.add(e.payload.sentence_id);
@@ -517,6 +536,8 @@ export function createSession({
         && versionOf(e.payload.card_id) === 1).length
         + rows.filter((r) => r.type !== 'R' && r.pre && r.pre.st === 0 && versionOf(r.card_id) > 1).length,
       read: rows.filter((r) => r.type === 'R' && r.pre && r.pre.st === 0).length,
+      rungs: unlocks.filter((e) => dayKey(e.ts) === today && /#L[23]$/.test(e.payload.card_id)).length
+        + rows.filter((r) => /^L[23]$/.test(r.type) && r.pre && r.pre.st === 0 && versionOf(r.card_id) > 1).length,
       l4: new Set(rows.filter((r) => r.type === 'L4').map((r) => r.card_id)),
       seen: new Set([...rows.map((r) => r.item_id), ...todayAll.map((e) => e.payload.item_id)]),
     });
@@ -672,6 +693,12 @@ export function createSession({
     return { correct: cur.correct, ...reveal(cur.correct ? 3 : 1) };
   }
 
+  function countUnlock(t, type) {
+    const r = dayRec(dayKey(t));
+    r.unlocked++;
+    if (type === 'L2' || type === 'L3') r.rungs++;
+  }
+
   function grade(rating) {
     if (!REVIEW_MODES.includes(cur.mode)) throw new Error('session.grade: not on a review card');
     const card = cur.card;
@@ -715,8 +742,8 @@ export function createSession({
       card.unlocked_at = at;
       events.push({ id: uuidv7(at, rand), device, ts: at, type: 'unlock', payload: { item_id: item.id, card_id: card.id, type: card.type } });
       setCard(card);
-      dayRec(dayKey(t)).unlocked++;
-    } else if (pre.st === 0 && card.type !== 'R' && versionOf(card.id) > 1) dayRec(dayKey(t)).unlocked++;
+      countUnlock(t, card.type);
+    } else if (pre.st === 0 && card.type !== 'R' && versionOf(card.id) > 1) countUnlock(t, card.type);
     if (cur.evidence) events.push({ id: uuidv7(t, rand), device, ts: t, type: 'tone_trial', payload: { ...cur.evidence, voice } });
     if (rating === 1 && card.type !== 'R' && isLeech(post)) {
       card.suspended = true;

@@ -4,7 +4,9 @@
 //     S7: sentences from upserts.sentences; {id, tombstoned:true} (or tombstones.sentences) leaves a contentless
 //     dead row that no later upsert revives, whatever its rev (the laptop never un-tombstones); `runway`
 //     ([{item_id, day}]) replaces the stored one (stored as {built_at, items:[{id, day}]}); an absent runway keeps
-//     the old one
+//     the old one. S12: `duo` ({day, only, units_done, words:[{id, first}]}, oldest first) replaces meta `duo` the same way
+//   validSetting(key, value) -> boolean       a known setting with a usable value
+//   staleToneMin(value, events) -> boolean    a saved 5 or 10 (old defaults) that no settings event chose
 //   coachBanners(coach) -> string[]                 Home banners from meta `coach` (HEAD.coach)
 //   pull(store, gh, key, {now?, drainHttp?}) -> Promise<{status:'ok'|'not_modified'|'none'|'offline'|'auth'|'error',
 //     bundles, packs, error?}>   ('blocked' too: GitHub refused while online; BLOCKED_TEXT goes to sync_error until a
@@ -12,7 +14,8 @@
 //     an archive whose `name` is not the requested one stops with an error; HEAD 404 is 'none' unless drainHttp is 404
 //   restore(store, gh, key, device, {now?, drainHttp?}) -> Promise<{status, bundles, packs, reviews, events, cards,
 //     skipped?: path[], error?}>   reads every up/ reviews|events|intake file not in the archive's `covered` (pastes
-//     named by a purge event are dropped again); an unreadable
+//     named by a purge event are dropped again). `settings` events are folded to the latest value per known key (ts,
+//     then id) and merged into meta `settings_user` where it has no value of its own; an unreadable
 //     one is skipped, returned in `skipped` and listed in sync_error
 //   purgeIntake(store, intakeId, event?) -> Promise  store.purgeIntake under the pack lock (a running pack cannot
 //     re-queue the text)
@@ -23,12 +26,13 @@
 //   syncStatus(store, now) -> Promise<{configured, lastSync, unsynced, unsyncedOld, paused, error, laptopStale}>
 //   requestPersist() -> Promise<boolean|null>  (A7);   storageEstimate() -> Promise<{usage, quota}|null>
 //   createSyncer({store, device, appVer, now?, sleep?, fetch?, base?}) ->
-//     run({pull=true}) -> Promise<{status:'unconfigured'|'done'|'error', drain?, pull?}>   calls are serialized
+//     run({pull=true}) -> Promise<{status:'unconfigured'|'done'|'error', drain?, pull?}>   calls are serialized; pull has
+//     `restored: true` when it was a restore (the app then reads its settings again)
 //     exclusive(fn) -> Promise   run fn between syncs (used for saveTarget)
 //     onHide() -> Promise   pack + best-effort keepalive flush
-// meta keys used: head_etag, applied_bundle, last_pull, last_sync, laptop_seen, sched, sched.params, sync_error,
+// meta keys used: duo, head_etag, applied_bundle, last_pull, last_sync, laptop_seen, sched, sched.params, sync_error,
 // sync_paused, restore_pending, cards_suspended, tombstoned_intake, tag_events, bundle_items, decoys, tone_pairs,
-// partner_words, coach, coach_health.
+// partner_words, coach, coach_health, settings_user (restore only).
 import { encryptJson, decryptBytes, encryptBytes, sha256hex, gunzip, OldSystem } from './crypt.js';
 import { createGitHub, GitHubError } from './github.js';
 import { createOutbox, drainErrorText, drainIdle } from './outbox.js';
@@ -36,6 +40,7 @@ import { loadKeystore, saveKeystore, isConfigured } from './keystore.js';
 import { foldCards } from './fold.js';
 import { uuidv7, defaultRand } from './util.js';
 import { refreshTagStats } from './tags.js';
+import { weakRank } from './dashboard.js';
 
 const ROWS_PER_FILE = 25;
 const EVENTS_PER_FILE = 50;
@@ -149,6 +154,38 @@ export function healthFields(h) {
   };
 }
 
+// bundle.duo -> the stored shape, or null (absent or not that shape: the stored one stays)
+function duoFields(d) {
+  if (!d || typeof d !== 'object' || !Array.isArray(d.words)) return null;
+  const text = (v) => (typeof v === 'string' ? v : null);
+  return {
+    day: text(d.day), only: d.only === true, units_done: Number.isFinite(d.units_done) ? d.units_done : null,
+    words: d.words.filter((w) => w && typeof w.id === 'string').map((w) => ({ id: w.id, first: text(w.first) })),
+  };
+}
+
+const int = (lo, hi) => (v) => Number.isInteger(v) && v >= lo && v <= hi;
+const flag = (v) => typeof v === 'boolean';
+const SETTING_CHECKS = {
+  new_per_day: int(0, 50), budget_min: int(5, 240), probable_per_day: int(0, 100), tone_min: int(3, 12),
+  zero_new_weekday: (v) => v === null || int(0, 6)(v), tone_colors: flag, fuzz: flag,
+  cloze_input: (v) => v === 'pick' || v === 'typed', weak_rank: (v) => weakRank(v) === v,
+};
+export const validSetting = (key, value) => Object.hasOwn(SETTING_CHECKS, key) && SETTING_CHECKS[key](value);
+// an old save stored every default with it: such a tone_min gives way unless an event shows he chose it
+export const staleToneMin = (value, events) => (value === 5 || value === 10)
+  && !events.some((e) => e.payload.key === 'tone_min' && e.payload.value === value);
+
+async function restoreSettings(store) {
+  const events = (await store.eventsByType('settings')).filter((e) => e.payload)
+    .sort((a, b) => a.ts - b.ts || (a.id < b.id ? -1 : 1));
+  const latest = new Map(events.map((e) => [e.payload.key, e.payload.value]));
+  const user = (await store.getMeta('settings_user')) || {};
+  if (staleToneMin(user.tone_min, events)) delete user.tone_min;
+  for (const [key, value] of latest) if (!Object.hasOwn(user, key) && validSetting(key, value)) user[key] = value;
+  await store.setMeta('settings_user', user);
+}
+
 export function coachBanners(coach) {
   const out = [];
   if (!coach) return out;
@@ -191,6 +228,8 @@ export async function applyBundle(store, bundle) {
     const list = bundle.runway.map((x) => ({ id: x.item_id, day: x.day ?? null }));
     await store.putRunway({ built_at: bundle.built_at ?? null, items: list });
   }
+  const duo = duoFields(bundle.duo);
+  if (duo) await store.setMeta('duo', duo);
   if (bundle.weekly !== undefined) await store.setMeta('weekly', bundle.weekly); // S11: weekly_plan suggestion, display only
   if (bundle.coach_health !== undefined) await store.setMeta('coach_health', healthFields(bundle.coach_health));
 
@@ -412,6 +451,7 @@ export async function restore(store, gh, key, device, { now = Date.now, drainHtt
     // S8: a purged paste can still sit in up/ or the archive until purge_now.cmd has run; it must not come back
     for (const e of await store.eventsByType('purge')) await purgeIntake(store, e.payload.intake_id);
     await refreshTagStats(store, now());
+    await restoreSettings(store);
 
     const folded = foldCards({
       reviews: (await store.allReviews()).sort(byTs),
@@ -500,7 +540,8 @@ export function createSyncer({ store, device, appVer, now = Date.now, sleep, fet
       const restoring = await store.getMeta('restore_pending');
       if ((doPull || restoring) && drain.stopped !== 'auth') {
         const opts = { now, drainHttp: drain.http };
-        pulled = restoring ? await restore(store, t.gh, t.key, device, opts) : await pull(store, t.gh, t.key, opts);
+        pulled = restoring ? { ...await restore(store, t.gh, t.key, device, opts), restored: true } // the app reloads settings
+          : await pull(store, t.gh, t.key, opts);
       }
       if (drain.stopped === 'error') { // a good pull clears sync_error; the failed upload must stay visible
         const msg = drainErrorText(drain.http);
