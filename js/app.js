@@ -1538,8 +1538,20 @@ function waitText(w) {
   return `${w.count} card${w.count === 1 ? '' : 's'} back in ${min} min`;
 }
 
+// S14: the meaning Duolingo teaches, with the dictionary's small under it
 function glossLine(item) {
-  return el('div', 'gloss', (item.gloss || []).slice(0, 3).join('; '));
+  const dict = (item.gloss || []).slice(0, 3).join('; ');
+  if (!item.duo_en) return el('div', 'gloss', dict);
+  const box = el('div');
+  box.appendChild(el('div', 'gloss', item.duo_en));
+  if (dict && dict !== item.duo_en) box.appendChild(el('div', 'muted small', dict));
+  return box;
+}
+
+// 'S2U4' -> 'Duolingo: section 2, unit 4'
+function unitText(item) {
+  const m = /^S(\d+)U(\d+)$/.exec(item.duo_unit || '');
+  return m ? `Duolingo: section ${m[1]}, unit ${m[2]}` : '';
 }
 
 function wordDetails(item) {
@@ -1553,6 +1565,7 @@ function wordDetails(item) {
   if (item.kanji_class === 'new') meta.appendChild(el('span', 'chip warn', ['new character', (item.kanji_new || []).join(' ')].join(': ').replace(/: $/, '')));
   for (const n of item.note_readings || []) meta.appendChild(el('span', 'chip', 'also: ' + n.marks + (n.gloss ? ' ' + n.gloss : '')));
   if (meta.childNodes.length) box.appendChild(meta);
+  if (unitText(item)) box.appendChild(el('div', 'muted small', unitText(item)));
   if ((item.measure_words || []).length) box.appendChild(el('div', 'muted', 'MW: ' + item.measure_words.map((m) => (m && typeof m === 'object') ? (m.hanzi || m.mw || m.s || JSON.stringify(m)) : m).join(' ')));
   return box;
 }

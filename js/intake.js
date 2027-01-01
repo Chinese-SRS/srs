@@ -202,7 +202,7 @@ export function quickWords(text, items) {
     for (let n = Math.min(longest, chars.length - k); n > 0; n--) {
       const hit = words.get(chars.slice(k, k + n).join(''));
       if (!hit) continue;
-      if (!seen.has(hit.id)) seen.set(hit.id, { id: hit.id, hanzi: hit.hanzi, pinyin: hit.pinyin_marks || '', gloss: (hit.gloss || [])[0] || '' });
+      if (!seen.has(hit.id)) seen.set(hit.id, { id: hit.id, hanzi: hit.hanzi, pinyin: hit.pinyin_marks || '', gloss: hit.duo_en || (hit.gloss || [])[0] || '' });
       k += n - 1;
       break;
     }

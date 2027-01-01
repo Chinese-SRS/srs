@@ -43,7 +43,7 @@ const STOP_WORDS = new Set(('a an the to of be in on at for and or is are am do 
 const hasClip = (i) => i.kind === 'word' && i.clip_ok !== false && !!(i.clips && i.clips.v1);
 const num = (v) => (v == null ? Infinity : v);
 const byFreq = (a, b) => num(a.freq_rank) - num(b.freq_rank) || num(a.hsk_order) - num(b.hsk_order) || (a.id < b.id ? -1 : 1);
-const gloss0 = (i) => (Array.isArray(i.gloss) ? i.gloss[0] : i.gloss) || '';
+const gloss0 = (i) => i.duo_en || (Array.isArray(i.gloss) ? i.gloss[0] : i.gloss) || '';
 const words = (g) => new Set(g.toLowerCase().split(/[^a-z']+/).filter((w) => w && !STOP_WORDS.has(w)));
 const shares = (a, b) => { const x = words(a); return [...words(b)].some((w) => x.has(w)); };
 

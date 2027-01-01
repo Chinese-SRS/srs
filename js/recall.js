@@ -36,6 +36,7 @@ export function senses(item) {
 
 export function recallPrompt(item) {
   if (!item || item.kind !== 'word' || !(item.syl || []).length) return null;
+  if (item.duo_ask) return { text: item.duo_ask, syllables: item.syl.length }; // S14: Duolingo's meaning, made on the laptop
   const first = (item.gloss || [])[0];
   if (!first || GRAMMAR.test(first)) return null; // the main meaning is a grammar note: nothing to recall it by
   const list = senses(item).slice(0, SENSES);
