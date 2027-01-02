@@ -24,6 +24,8 @@ import { dayKey } from './day.js';
 import { icon, withIcon, flame, waves, confetti, panda } from './icons.js';
 import { streak } from './streak.js';
 import { duoPace } from './duo_pace.js';
+import { ipa, INITIAL, TONE_LETTER } from './ipa.js';
+import { DRILLS, DRILL_LENGTH, drillById, drillState, drillSource, drillSample, focusDrill } from './drill.js';
 import { uuidv7, clampInt, parseClock } from './util.js';
 import { pinyinView, sentenceView } from './pinyin_view.js';
 import { unlock, BadPassphrase } from './crypt.js';
@@ -540,6 +542,7 @@ async function goHome() {
   ui.err = null;
   ui.msg = null;
   ui.tone = null;
+  ui.drill = null;
   ui.place = null;
   if (!pasteUnsaved()) ui.paste = null;
   ui.pastes = null;
@@ -596,6 +599,10 @@ function flushTrials() {
 let unsaved = 0;
 function countTrial() { if (++unsaved >= 10) { unsaved = 0; flushTrials(); } }
 
+// the inputs of a sound drill at the step he has reached; null without a drill
+const drillData = () => ({ words: ui.s6.audible, pairs: ui.s6.pairs, partnerWords: ui.s6.audiblePartners });
+const source = (id) => (id ? drillSource(id, { ...drillData(), step: drillState(id, ui.s6.trials).step }) : null);
+
 const toneLabel = () => `Tone \u00b7 ${settings.tone_min} min`;
 
 // called straight from a tap: everything up to the first play() is synchronous
@@ -603,7 +610,7 @@ function startTone() {
   const d = ui.s6;
   const block = createToneBlock({
     words: d.audible, partnerWords: d.audiblePartners, pairs: d.pairs, stats: d.stats, lapse: d.lapse,
-    now, minutes: settings.tone_min, device, duo: d.duo, history: d.trials,
+    now, minutes: settings.tone_min, device, duo: d.duo, history: d.trials, focus: source(focusDrill(d.trials)),
   });
   const trial = block.next();
   if (!trial) { ui.msg = 'No tone audio yet.'; ui.view = 'home'; render(); return; }
@@ -613,6 +620,30 @@ function startTone() {
   ui.view = 'tone';
   render();
   playTimed(trial.clip);
+}
+
+// a sound drill: DRILL_LENGTH trials of one contrast on the tone screen. Called straight from a tap, like startTone.
+function startDrill(id) {
+  const from = source(id);
+  const plan = [];
+  for (let i = 0; i < DRILL_LENGTH; i++) { const t = from.next(); if (t) plan.push(t); }
+  const block = createToneBlock({ words: ui.s6.audible, stats: ui.s6.stats, plan, now, device, context: 'drill' });
+  const trial = block.next();
+  if (!trial) return;
+  unsaved = 0;
+  ui.tone = { block, trial, res: null, picked: null, done: null, drill: id, total: plan.length };
+  ui.err = null;
+  ui.view = 'tone';
+  render();
+  playTimed(trial.clip);
+}
+
+function openDrills() {
+  player.stop();
+  ui.tone = null;
+  ui.drill = null;
+  ui.view = 'drills';
+  render();
 }
 
 function toneAdvance() {
@@ -669,6 +700,12 @@ function pinyinSpans(syl) {
   return box;
 }
 
+function ipaSpan(syl) {
+  const s = el('span', 'ipa', `[${syl.map((x) => ipa(x.s, x.t) || x.s).join(' ')}]`);
+  s.lang = 'zh-Latn-fonipa';
+  return s;
+}
+
 function trialOptions(trial, picked, onPick) {
   const box = el('div', 'options two');
   if (trial.options.every((o) => o.syl.length === 1)) box.className += ' one';
@@ -679,7 +716,9 @@ function trialOptions(trial, picked, onPick) {
     const b = el('button', cls);
     b.type = 'button';
     if (o.hanzi) b.appendChild(el('span', 'opt-hz', o.hanzi));
-    b.appendChild(pinyinSpans(o.syl));
+    if (trial.drill && trial.drill.startsWith('tone.')) b.appendChild(shapeRow(o.syl));
+    else b.appendChild(pinyinSpans(o.syl));
+    if (/^(init|final)\./.test(trial.contrast || '')) b.appendChild(ipaSpan(o.syl));
     b.addEventListener('click', tap(() => onPick(i)));
     box.appendChild(b);
   });
@@ -757,7 +796,17 @@ function viewTone() {
   const t = ui.tone;
   if (t.done) {
     const pct = t.done.n ? Math.round((t.done.correct / t.done.n) * 100) : 0;
-    f.appendChild(party('Tone block done', t.done.n > 0, [['tone', t.done.n, 'Trials', 'c'], ['check', `${pct}%`, 'Right', 'b']]));
+    f.appendChild(party(t.drill ? drillName(drillById(t.drill)) : 'Tone block done', t.done.n > 0, [['tone', t.done.n, 'Trials', 'c'], ['check', `${pct}%`, 'Right', 'b']]));
+    if (t.drill) {
+      f.appendChild(el('p', 'muted mid', drillLine(t.drill)));
+      const again = btn('Again', 'coral big', () => startDrill(t.drill));
+      if (!t.grid) again.disabled = true; // until this drill's answers are stored: they decide the next step
+      f.appendChild(again);
+      f.appendChild(btn('Sound drills', 'big', openDrills));
+      const failed = failBanner();
+      if (failed) f.appendChild(failed);
+      return f;
+    }
     f.appendChild(accuracyTable(t.done.accuracy));
     if (t.grid) f.appendChild(panel('Tone pairs (28 d)', toneGridBox(t.grid)));
     const sticky = failBanner();
@@ -769,10 +818,11 @@ function viewTone() {
   const left = Math.ceil(sum.msLeft / 1000);
   const bar = el('div', 'topbar');
   bar.appendChild(btn('Stop', 'ghost', finishTone));
-  bar.appendChild(progressBar(settings.tone_min * 60 - left, settings.tone_min * 60));
+  bar.appendChild(t.drill ? progressBar(sum.n, t.total) : progressBar(settings.tone_min * 60 - left, settings.tone_min * 60));
   f.appendChild(bar);
-  f.appendChild(el('div', 'muted small mid', `${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')} left \u00b7 ${sum.correct}/${sum.n} right`
-    + (t.trial.level ? ` \u00b7 Level ${t.trial.level}` : '')));
+  const clock = t.drill ? `${t.trial.n} of ${t.total}` : `${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')} left`;
+  f.appendChild(el('div', 'muted small mid', `${clock} \u00b7 ${sum.correct}/${sum.n} right`
+    + (t.trial.drill ? ` \u00b7 ${drillName(drillById(t.trial.drill))}` : t.trial.level ? ` \u00b7 Level ${t.trial.level}` : '')));
   const sandhi = t.trial.kind === 'sandhi';
   f.appendChild(ask(sandhi ? 'Which tones do you HEAR?' : 'Which one did you hear?'));
   f.appendChild(playButton(() => { playClip(t.trial.clip); redraw(root); }, true, 'mini'));
@@ -785,9 +835,85 @@ function viewTone() {
       box.appendChild(shapes);
       box.appendChild(el('div', 'muted small mid', TRACE));
     }
+    if (t.trial.kind === 'pair' && !t.res.correct) box.appendChild(compareRow(t.trial));
     box.appendChild(btn('Next', t.res.correct ? 'primary big' : 'sun big', toneAdvance));
     f.appendChild(box);
   }
+  return f;
+}
+
+// both sides of a minimal pair, each on its own button
+function compareRow(trial) {
+  const row = el('div', 'row');
+  for (const w of [trial.word, trial.other]) {
+    const id = w.tone_clips[trial.voice] || Object.values(w.tone_clips)[0];
+    row.appendChild(withIcon(btn(w.syl.map((x) => x.s).join(' '), 'big', () => playClip(id)), 'play'));
+  }
+  return row;
+}
+
+// ---- sound drills (docs/S19_drills.md) ----
+const sideName = (d, x) => (d.group === 'tone' ? `tone ${x}` : x);
+const drillName = (d) => (d.group === 'tone' ? `Tone ${d.a} / ${d.b}` : `${d.a} / ${d.b}`);
+const drillIpa = (d) => [d.a, d.b].map((x) => `[${d.group === 'tone' ? TONE_LETTER[x] : INITIAL[x]}]`).join(' ');
+const STEP_NAME = { 1: 'one voice', 2: 'all voices', 3: 'in words' };
+function drillLine(id) {
+  const s = drillState(id, ui.s6.trials);
+  const step = s.passed ? 'passed' : `step ${s.step} of ${s.steps}: ${STEP_NAME[s.step]}`;
+  return s.rate === null ? step : `${step} \u00b7 last ${Math.min(s.n, 20)}: ${Math.round(s.rate * 100)}%`;
+}
+
+function viewDrills() {
+  const f = document.createDocumentFragment();
+  const bar = el('div', 'topbar');
+  bar.appendChild(btn('Home', 'ghost', goHome));
+  bar.appendChild(el('h2', null, 'Sound drills'));
+  f.appendChild(bar);
+  const data = drillData();
+  for (const [group, title] of [['tone', 'Tones'], ['cons', 'Consonants']]) {
+    f.appendChild(el('h2', null, title));
+    for (const d of DRILLS.filter((x) => x.group === group)) {
+      if (!drillSample(d.id, data)) continue;
+      const b = btn('', 'rowcard', () => { ui.drill = d.id; ui.view = 'drill'; render(); });
+      const txt = el('span', 'txt');
+      const top = el('span', 'drilltop', drillName(d));
+      const sym = el('span', 'ipa', drillIpa(d));
+      top.appendChild(sym);
+      txt.appendChild(top);
+      txt.appendChild(el('span', 'muted small', drillLine(d.id)));
+      b.appendChild(txt);
+      b.appendChild(icon('next'));
+      f.appendChild(b);
+    }
+  }
+  return f;
+}
+
+// the two sounds side by side, then Start
+function viewDrill() {
+  const f = document.createDocumentFragment();
+  const d = drillById(ui.drill);
+  const bar = el('div', 'topbar');
+  bar.appendChild(btn('Back', 'ghost', openDrills));
+  bar.appendChild(el('h2', null, drillName(d)));
+  f.appendChild(bar);
+  const pair = drillSample(d.id, drillData());
+  const row = el('div', 'options two');
+  [['a', d.a], ['b', d.b]].forEach(([k, x], i) => {
+    const s = pair[k];
+    const b = el('button', 'big opt');
+    b.type = 'button';
+    b.appendChild(el('span', 'small', sideName(d, x)));
+    b.appendChild(d.group === 'tone' ? shapeRow(s.syl) : pinyinSpans(s.syl));
+    b.appendChild(ipaSpan(s.syl));
+    if (d.note) b.appendChild(el('span', 'muted small', d.note[i]));
+    b.appendChild(icon('play'));
+    b.addEventListener('click', tap(() => { playClip(s.clip); redraw(b); }));
+    row.appendChild(b);
+  });
+  f.appendChild(row);
+  f.appendChild(el('p', 'muted mid', drillLine(d.id)));
+  f.appendChild(btn(`Start \u00b7 ${DRILL_LENGTH}`, 'coral huge', () => startDrill(d.id)));
   return f;
 }
 
@@ -1432,6 +1558,12 @@ function viewHome() {
   tone.appendChild(icon('next'));
   if (!ui.s6 || !ui.s6.toneReady) tone.disabled = true;
   f.appendChild(tone);
+  const drills = btn('', 'rowcard', openDrills);
+  drills.appendChild(medal('tone', ''));
+  drills.appendChild(el('span', 'txt', 'Sound drills'));
+  drills.appendChild(icon('next'));
+  if (tone.disabled) drills.disabled = true;
+  f.appendChild(drills);
   const pace = ui.s6 && duoPace(ui.s6.duo, now());
   if (pace) f.appendChild(paceCard(pace));
   const duo = ui.s6 && ui.s6.duoCounts;
@@ -2507,7 +2639,7 @@ function render() {
     ui.tone && ui.tone.trial && ui.tone.trial.n, ui.tone && !!ui.tone.res, ui.tone && !!ui.tone.done,
     ui.place && ui.place.stage, ui.place && ui.place.trial && ui.place.trial.n, ui.place && ui.place.ci,
     ui.paste && ui.paste.stage, ui.pastes && ui.pastes.open && ui.pastes.open.id, ui.pastes && ui.pastes.confirm,
-    ui.check && ui.check.answers.length, ui.check && ui.check.revealed, ui.check && ui.check.done].join('|');
+    ui.drill, ui.check && ui.check.answers.length, ui.check && ui.check.revealed, ui.check && ui.check.done].join('|');
   const fresh = key !== lastScreenKey;
   if (fresh) { lockUntil = performance.now() + LOCK_MS; lastScreenKey = key; }
   const f = el('div', `screen v-${ui.view}${fresh ? ' enter' : ''}`);
@@ -2528,6 +2660,8 @@ function render() {
     }
     else if (ui.view === 'done') f.appendChild(viewDone());
     else if (ui.view === 'tone') f.appendChild(viewTone());
+    else if (ui.view === 'drills') f.appendChild(viewDrills());
+    else if (ui.view === 'drill') f.appendChild(viewDrill());
     else if (ui.view === 'stats') f.appendChild(viewStats());
     else if (ui.view === 'check') f.appendChild(viewCheck());
     else if (ui.view === 'placement') f.appendChild(viewPlacement());

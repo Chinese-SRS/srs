@@ -281,3 +281,6 @@ table.grid td span { display: block; font-size: 11px; }
 .rowcard .act { min-height: 54px; min-width: 60px; }
 .tuneline { align-items: center; } .tuneline .txt { flex: 1 1 0; } .tuneline button { flex: 0 0 auto; }
 .tuneline { padding: 8px 0; text-align: left; } .tuneline ~ button { align-self: stretch; width: 100%; }
+.ipa { font-family: "Noto Sans", "Helvetica Neue", "Segoe UI", sans-serif; font-weight: 500; font-size: 19px; color: var(--muted); white-space: nowrap; }
+.drilltop { display: flex; justify-content: space-between; gap: 12px; align-items: baseline; }
+.rowcard .txt > .small { display: block; }

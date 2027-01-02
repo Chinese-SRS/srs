@@ -9,7 +9,8 @@
 //   singleTrial(word) / disyllableTrial(word, words, rand) / pairTrial(pair, byId, rand) -> trial without voice
 //        trial = {kind:'single'|'disyllable'|'pair', contrast, item_id, word, options:[{label, syl, id?, hanzi?}], answer}
 //   createToneBlock({words, partnerWords?, pairs?, stats?, lapse?, rand, now, minutes=5, device, context='block', plan?,
-//        duo?=null (meta `duo`), history?=[] (stored tone_trial events)})
+//        duo?=null (meta `duo`), history?=[] (stored tone_trial events), focus?=null ({next() -> trial|null}: a drill of
+//        drill.js that gets FOCUS_SHARE of the trials; its answers never count towards a level)})
 //        -> {next(), answer(index, rtMs), done(), drain(), summary(), accuracy(), current(), levels()}
 //   S12 levels (only with `duo` and without `plan`; else the 30/50/20 block of before):
 //        L1 single tones, L2 two-syllable pairs, L3 Duolingo words of 1-2 syllables (needs DUO_MIN = 12 of them), L4 tone
@@ -41,6 +42,8 @@ export const LEVEL_WINDOW = 20;
 export const LEVEL_PASS = 0.85;
 export const NEWEST_SHARE = 0.6;
 export const DUO_MIN = 12;
+export const FOCUS_SHARE = 0.4;
+const WEAK_TONE = 1.5; // a weak tone is asked this much more often than another: never so often that it gives itself away
 const DAY = 86400000;
 
 const MARK = { 1: '\u0304', 2: '\u0301', 3: '\u030c', 4: '\u0300' };
@@ -191,6 +194,7 @@ export function sandhiTrial(word, rand = defaultRand) {
 }
 
 export function trialLevel(p) {
+  if (p.drill) return null;
   if (p.kind === 'pair') return null;
   if (p.level >= 1 && p.level <= 4) return p.level;
   if (p.kind === 'sandhi') return 4;
@@ -243,7 +247,7 @@ export function pairTrial(pair, byId, rand = defaultRand) {
 
 export function createToneBlock({
   words = [], partnerWords = [], pairs = [], stats = [], lapse = new Set(), rand = defaultRand, now = Date.now,
-  minutes = 5, device = 'phone', context = 'block', plan = null, duo = null, history = [],
+  minutes = 5, device = 'phone', context = 'block', plan = null, duo = null, history = [], focus = null,
 }) {
   const pool = toneWords(words);
   // a pair side may be an item with only its word clip (Xiaoxiao)
@@ -316,7 +320,24 @@ export function createToneBlock({
     return kinds[kinds.length - 1] || null;
   }
 
+  // one-syllable trials: the tone first, then a word, so every tone keeps coming whatever the pool holds
+  function toneFirst(list, all) {
+    const weak = weakSet(statsList(tagState));
+    const have = [1, 2, 3, 4].filter((t) => all.some((w) => w.syl[0].t === t));
+    const share = (t) => (weak.has(`tone.single.${t}`) ? WEAK_TONE : 1);
+    let x = rand() * have.reduce((a, t) => a + share(t), 0);
+    let tone = have[have.length - 1];
+    for (const t of have) { x -= share(t); if (x < 0) { tone = t; break; } }
+    const of = (l) => l.filter((w) => w.syl[0].t === tone);
+    return of(list).length ? of(list) : of(all);
+  }
+
   function draw() {
+    if (focus && rand() < FOCUS_SHARE) {
+      let t = focus.next();
+      for (let i = 0; t && t.item_id === lastItem && i < 5; i++) t = focus.next(); // not the word just revealed
+      if (t) return { ...t, pool: 'focus' };
+    }
     const level = levelled ? drawLevel() : null;
     const from = level ? pools[level] : eligible;
     const kind = drawKind(from);
@@ -325,8 +346,12 @@ export function createToneBlock({
     const name = x < POOL.weak ? 'weak' : x < POOL.weak + POOL.lapse ? 'lapse' : 'random';
     const b = buckets(kind, from[kind]);
     let list = b[name].length ? b[name] : b.random; // an empty pool's share goes to the random pool
-    const key = (e) => (kind === 'pair' ? e.a : e.id);
-    if (list.length > 1) list = list.filter((e) => key(e) !== lastItem);
+    if (kind === 'single') {
+      const other = (l) => l.filter((w) => w.id !== lastItem);
+      list = toneFirst(other(list), other(b.random).length ? other(b.random) : b.random);
+    }
+    const isLast = (e) => (kind === 'pair' ? e.a === lastItem || e.b === lastItem : e.id === lastItem);
+    if (list.some((e) => !isLast(e))) list = list.filter((e) => !isLast(e));
     const e = pickOne(list, rand);
     let t;
     if (kind === 'pair') t = pairTrial(e, byId, rand);
@@ -400,10 +425,12 @@ export function createToneBlock({
       : trialTags(t.word.syl, t.contrast, wrong, tested(t));
     const ts = now();
     const payload = {
-      context, item_id: t.item_id, kind: t.kind, contrast: t.contrast, voice: t.voice,
+      context: t.drill ? 'drill' : context, // two answers only: kept out of the four-way statistics
+      item_id: t.item_id, kind: t.kind, contrast: t.contrast, voice: t.voice,
       options: t.options.map((o) => o.label), choice: t.options[choice] ? t.options[choice].label : null,
       correct, wrong_syllables: wrong, tags, fail_tags, rt_ms: Math.max(0, Math.round(rtMs)),
       ...(t.level ? { level: t.level } : {}),
+      ...(t.drill ? { drill: t.drill, step: t.step } : {}),
     };
     const event = { id: uuidv7(ts, rand), device, ts, type: 'tone_trial', payload };
     pending.push(event);
