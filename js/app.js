@@ -11,6 +11,8 @@
 // (event `weak_rank`, sets the tone minutes); tone levels and the L4 "Which tones do you HEAR?" screen; the tone-pair
 // grid on the tone end screen and Stats. Settings are read (and checked) at boot and again after a restore; Save writes
 // only what he changed on that screen.
+// S15: pitch lines on new words, sound cards and missed tone trials (tone_shape.js); his own memory hook on the answer
+// side of word cards (hooks.js, event `hook`).
 // No innerHTML, textContent only. Sync runs after the tap that triggers it, never before player.play().
 // iOS audio rule: the first clip of a session plays synchronously inside the Start tap (the session is already loaded
 // when Home shows), and the next card's clip starts inside the grade tap before the write promise is awaited.
@@ -39,6 +41,8 @@ import {
   computeDashboard, planLines, toneGrid, weakMismatch, noteDue, duoCounts, weakRank, toneMinFor, WEAK_KEYS,
   TONE_MINUTES,
 } from './dashboard.js';
+import { spokenSyl, contours, shapeSvg, shapeRow, redraw } from './tone_shape.js';
+import { foldHooks, countMisses, asksHook, cleanHook, HOOK_MAX } from './hooks.js';
 import { probeOffer, transferOffer, checkEvent, mockPayload } from './probe.js';
 
 const APP_VER = 'S7-dev';
@@ -52,7 +56,7 @@ const clock = parseClock(new URLSearchParams(location.search).get('clock'), loca
 const now = () => Date.now() + clock.offset;
 
 // ---- state ----
-const ui = { view: 'home', typed: '', revealed: false, pre: null, err: null, msg: null, home: null, summary: null, seed: null, loading: true, fatal: null, sync: null, syncMsg: '', saved: null, storage: null, s6: null, tone: null, place: null, paste: null, pastes: null, stats: null, dash: null, weekly: null, offers: {}, offersDay: null, check: null, saving: false };
+const ui = { view: 'home', typed: '', revealed: false, pre: null, err: null, msg: null, home: null, summary: null, seed: null, loading: true, fatal: null, sync: null, syncMsg: '', saved: null, storage: null, s6: null, tone: null, place: null, paste: null, pastes: null, stats: null, dash: null, weekly: null, offers: {}, offersDay: null, check: null, saving: false, hooks: new Map(), misses: new Map(), hook: null };
 let store, session, audio, player, settings, device, syncer;
 let audioPacks = ''; // names of the packs the current PackAudio was built from
 let schedParams = ''; // the sched.params the scheduler was last initialised with
@@ -162,6 +166,8 @@ async function loadS6(stats) {
     store.eventsByType('placement_result'), store.getMeta('tone_pairs'), store.getMeta('partner_words'), store.getMeta('decoys'),
   ]);
   const [intake, focus, leeches] = await Promise.all([store.eventsByType('intake'), store.getMeta('focus_tags'), store.eventsByType('leech')]);
+  ui.hooks = foldHooks(await store.eventsByType('hook'));
+  ui.misses = countMisses(reviews, ui.hooks);
   const folded = foldStatus([...intro, ...probable, ...status, ...hints, ...rejects, ...leeches]);
   ui.s6 = {
     items: items.map((i) => applyStatus(i, folded.get(i.id))),
@@ -372,6 +378,7 @@ function onStart() {
   ui.revealed = false;
   ui.pre = null;
   ui.typed = '';
+  ui.hook = null;
   if (cur.mode === 'wait') {
     ui.summary = session.summary();
     ui.view = 'done';
@@ -425,6 +432,7 @@ function onContinue() {
   ui.pre = null;
   if (cur.card) {
     ui.typed = '';
+    ui.hook = null;
     ui.view = 'card';
     render();
     playArrival(cur); // inside the tap handler, synchronous
@@ -469,6 +477,8 @@ function onFlag() {
 
 function onGrade(rating) {
   let res;
+  const cur = session.current();
+  const itemId = cur.item && cur.item.id;
   try {
     res = session.grade(rating); // synchronous up to the (un-awaited) write
   } catch (e) {
@@ -479,6 +489,8 @@ function onGrade(rating) {
   ui.pre = null;
   ui.typed = '';
   watch(res && res.write);
+  const noted = settleHook(itemId);
+  if (rating === 1 && itemId && !noted) ui.misses.set(itemId, (ui.misses.get(itemId) || 0) + 1);
   afterAdvance(); // renders, then starts the next clip before the write settles
   const n = session.summary().reviews;
   if (n && n % 20 === 0 && ui.view === 'card') syncSoon({ pull: false });
@@ -676,6 +688,25 @@ function sandhiReveal(word) {
   return box;
 }
 
+// S15: after a wrong answer, the pitch lines of what was heard over those of what he picked; null when the two have the
+// same lines (a pair that differs in a consonant or vowel). A minimal pair's options are written, so its words are used.
+function missedShapes(t) {
+  const { kind, options, answer, word, other } = t.trial;
+  const heard = kind === 'pair' ? spokenSyl(word) : options[answer].syl;
+  const picked = kind === 'pair' ? spokenSyl(other) : options[t.picked].syl;
+  const lines = (syl) => JSON.stringify(contours(syl.map((x) => x.t)));
+  if (lines(heard) === lines(picked)) return null;
+  const box = el('div', 'word');
+  for (const [label, syl] of [['Heard', heard], ['You picked', picked]]) {
+    const line = el('div', 'field');
+    line.appendChild(el('span', null, label));
+    line.appendChild(shapeRow(syl));
+    box.appendChild(line);
+  }
+  box.appendChild(el('div', 'muted small', TRACE));
+  return box;
+}
+
 function accuracyTable(rows) {
   const box = el('div', 'acc muted');
   for (const r of rows) box.appendChild(el('span', 'chip', `${tagName(r.tag)}: ${r.correct}/${r.n}`));
@@ -702,10 +733,12 @@ function viewTone() {
   const sandhi = t.trial.kind === 'sandhi';
   if (sandhi) f.appendChild(el('h2', null, 'Which tones do you HEAR?'));
   f.appendChild(el('div', 'listen', '\u266a'));
-  f.appendChild(btn('Replay', null, () => playClip(t.trial.clip)));
+  f.appendChild(btn('Replay', null, () => { playClip(t.trial.clip); redraw(root); }));
   f.appendChild(trialOptions(t.trial, t.picked, onToneAnswer));
-  if (sandhi && t.res) f.appendChild(sandhiReveal(t.trial.word));
   if (t.res && (sandhi || !t.res.correct)) f.appendChild(btn('Next', 'primary big', toneAdvance));
+  const shapes = t.res && !t.res.correct && missedShapes(t);
+  if (shapes) f.appendChild(shapes);
+  if (sandhi && t.res) f.appendChild(sandhiReveal(t.trial.word));
   f.appendChild(accuracyTable(t.block.accuracy()));
   f.appendChild(btn('Stop', null, finishTone));
   return f;
@@ -1554,10 +1587,18 @@ function unitText(item) {
   return m ? `Duolingo: section ${m[1]}, unit ${m[2]}` : '';
 }
 
-function wordDetails(item) {
+const TRACE = 'Trace the line with your hand as you say it';
+
+// S15: the pinyin with each syllable's pitch line over it; the lines follow the spoken tones
+function shapedPinyin(item) {
+  const lines = contours(spokenSyl(item).map((x) => x.t));
+  return pinyinView(item, (i) => shapeSvg(lines[i], spokenSyl(item)[i].t, i));
+}
+
+function wordDetails(item, { shapes = false } = {}) {
   const box = el('div', 'word');
   box.appendChild(el('p', 'hanzi', item.hanzi));
-  box.appendChild(pinyinView(item));
+  box.appendChild(shapes ? shapedPinyin(item) : pinyinView(item));
   box.appendChild(glossLine(item));
   // design 8.1: `same` gets no character drilling; `variant` shows the Japanese form small; `new` is flagged
   if (item.kanji_class === 'variant' && item.ja_form) box.appendChild(el('div', 'muted small', 'Japanese: ' + item.ja_form));
@@ -1567,6 +1608,70 @@ function wordDetails(item) {
   if (meta.childNodes.length) box.appendChild(meta);
   if (unitText(item)) box.appendChild(el('div', 'muted small', unitText(item)));
   if ((item.measure_words || []).length) box.appendChild(el('div', 'muted', 'MW: ' + item.measure_words.map((m) => (m && typeof m === 'object') ? (m.hanzi || m.mw || m.s || JSON.stringify(m)) : m).join(' ')));
+  return box;
+}
+
+// ---- S15: his own memory hook, on the answer side only ----
+// ui.hook = {item_id, text, edit}: what he is typing for the card on screen
+const missedNow = (cur) => cur.commit === 'none' || cur.correct === false;
+const hookAsked = (cur) => asksHook({ hook: ui.hooks.get(cur.item.id), misses: ui.misses.get(cur.item.id), missedNow: missedNow(cur) });
+
+function writeHook(itemId, text) {
+  const ts = now();
+  const clean = cleanHook(text);
+  ui.hooks.set(itemId, { text: clean, ts });
+  ui.misses.delete(itemId); // the count starts again after every answer to the question
+  watch(store.appendEvent({ id: uuidv7(ts, Math.random), device, ts, type: 'hook', payload: { item_id: itemId, text: clean } }));
+}
+
+// a grade closes the box: typed text is saved, and a question left empty counts as "not now". True = an event was written
+// (or had been, on this card), so this card's own Again is already behind the newest hook event.
+function settleHook(itemId) {
+  const h = ui.hook;
+  ui.hook = null;
+  if (!h || h.item_id !== itemId) return false;
+  const old = (ui.hooks.get(itemId) || {}).text || '';
+  const text = cleanHook(h.text);
+  if (h.open && (h.asked || text !== old)) { writeHook(itemId, text); return true; } // an erased hook is a deleted one
+  return !!h.saved;
+}
+
+function hookBox(cur) {
+  const item = cur.item;
+  const saved = (ui.hooks.get(item.id) || {}).text || '';
+  if (!ui.hook || ui.hook.item_id !== item.id) {
+    const asked = hookAsked(cur);
+    ui.hook = { item_id: item.id, text: saved, open: asked, asked, saved: false };
+  }
+  const h = ui.hook;
+  const box = el('div', h.open ? 'note hook' : 'hook');
+  if (!h.open) {
+    if (saved) box.appendChild(el('div', 'hook-text', 'Hook: ' + saved));
+    box.appendChild(btn(saved ? 'Edit hook' : 'Add a hook', 'small', () => {
+      h.open = true;
+      h.text = saved;
+      render();
+      root.querySelector('.hook input').focus(); // inside the tap, or iOS keeps the keyboard shut
+    }));
+    return box;
+  }
+  box.appendChild(el('div', null, h.asked ? 'Missed twice. What does it remind you of?' : 'What does it remind you of?'));
+  const input = el('input', 'typed');
+  input.type = 'text';
+  input.value = h.text;
+  input.maxLength = HOOK_MAX;
+  input.placeholder = 'a person, place or moment';
+  input.setAttribute('aria-label', 'Memory hook');
+  input.addEventListener('input', () => { h.text = input.value; });
+  const save = () => {
+    writeHook(item.id, h.text);
+    Object.assign(h, { open: false, asked: false, saved: true });
+    render();
+    lockUntil = performance.now() + LOCK_MS; // the grades just moved up to where this button was
+  };
+  input.addEventListener('keydown', (ev) => { if (ev.key === 'Enter' && !ev.isComposing) save(); });
+  box.appendChild(input);
+  box.appendChild(btn('Save hook', null, save));
   return box;
 }
 
@@ -1698,10 +1803,11 @@ function viewL2(cur) {
   }
   const line = resultLine(cur);
   if (line) f.appendChild(line);
-  f.appendChild(wordDetails(item));
+  f.appendChild(wordDetails(item, { shapes: true }));
+  f.appendChild(hookBox(cur));
   if (cur.sentence) f.appendChild(sentenceView(cur.sentence));
   const rp = el('div', 'row');
-  rp.appendChild(btn('Replay', null, () => playClip(cur.sclips.word)));
+  rp.appendChild(btn('Replay', null, () => { playClip(cur.sclips.word); redraw(root); }));
   if (cur.sentence) rp.appendChild(btn('Sentence', null, () => playClip(cur.sentence.clip)));
   f.appendChild(rp);
   f.appendChild(gradeRow(cur));
@@ -1755,7 +1861,10 @@ function viewL3(cur) {
   if (cur.sentence) f.appendChild(sentenceView(cur.sentence));
   const said = youSaid(cur.sentence);
   if (said) f.appendChild(said);
-  if (item.kind === 'word') f.appendChild(wordDetails(item));
+  if (item.kind === 'word') {
+    f.appendChild(wordDetails(item));
+    f.appendChild(hookBox(cur));
+  }
   const rp = el('div', 'row');
   if (cur.sentence) {
     rp.appendChild(btn('Replay', null, () => playClip(cur.sentence.clip)));
@@ -1784,7 +1893,8 @@ function viewL4(cur) {
     if (m.clip) box.appendChild(btn('Play', null, () => playClip(m.clip)));
     f.appendChild(box);
   }
-  f.appendChild(pinyinView(item));
+  f.appendChild(shapedPinyin(item));
+  f.appendChild(hookBox(cur));
   f.appendChild(gradeRow(cur));
   return f;
 }
@@ -1799,6 +1909,7 @@ function viewR(cur) {
     return f;
   }
   f.appendChild(wordDetails(item));
+  f.appendChild(hookBox(cur));
   const rp = el('div', 'row');
   rp.appendChild(btn('Replay', null, () => playClip(cur.sclips.word)));
   f.appendChild(rp);
@@ -1817,13 +1928,14 @@ function viewW(cur) {
     f.appendChild(btn('Show', 'primary big', () => revealWith(() => session.commit('show'), (c) => [c.sclips.word])));
     return f;
   }
-  f.appendChild(wordDetails(cur.item));
+  f.appendChild(wordDetails(cur.item, { shapes: true }));
+  f.appendChild(hookBox(cur));
   if (also.length) {
     f.appendChild(el('div', 'note', 'Also counts: ' + also.slice(0, 4).map((i) => `${i.hanzi} ${i.pinyin_marks || ''}`.trim()).join(', ')));
   }
   const rp = el('div', 'row');
-  rp.appendChild(btn('Replay', null, () => playClip(cur.sclips.word)));
-  rp.appendChild(btn('Slow', null, () => playClip((cur.item.clips || {}).v1_slow)));
+  rp.appendChild(btn('Replay', null, () => { playClip(cur.sclips.word); redraw(root); }));
+  rp.appendChild(btn('Slow', null, () => { playClip((cur.item.clips || {}).v1_slow); redraw(root); }));
   f.appendChild(rp);
   f.appendChild(gradeRow(cur));
   return f;
@@ -1848,15 +1960,18 @@ function viewCard() {
   }
   if (cur.mode === 'L0') {
     f.appendChild(el('div', 'muted', fix ? 'Your correction' : 'New word'));
-    if (!fix) f.appendChild(wordDetails(item));
+    if (!fix) {
+      f.appendChild(wordDetails(item, { shapes: true }));
+      f.appendChild(el('div', 'muted small', TRACE));
+    }
     if (cur.ffBanner) f.appendChild(ffBanner(cur));
     if (cur.sentence) f.appendChild(sentenceView(cur.sentence));
     const said = youSaid(cur.sentence);
     if (said) f.appendChild(said);
     const clips = item.clips || {};
     const row = el('div', 'row');
-    row.appendChild(btn('Replay', null, () => playArrival(cur)));
-    row.appendChild(btn('Slow', null, () => playClip(fix ? cur.sclips.slow : clips.v1_slow)));
+    row.appendChild(btn('Replay', null, () => { playArrival(cur); redraw(root); }));
+    row.appendChild(btn('Slow', null, () => { playClip(fix ? cur.sclips.slow : clips.v1_slow); redraw(root); }));
     f.appendChild(row);
     if (!fix && !clips.v1) f.appendChild(el('div', 'muted', 'No audio for this word.'));
     f.appendChild(btn('Got it', 'primary big', onIntroduce));
@@ -1876,7 +1991,10 @@ function viewCard() {
   if (cur.sentence) f.appendChild(sentenceView(cur.sentence));
   const said = youSaid(cur.sentence);
   if (said) f.appendChild(said);
-  if (!fix) f.appendChild(wordDetails(item));
+  if (!fix) {
+    f.appendChild(wordDetails(item));
+    f.appendChild(hookBox(cur));
+  }
   f.appendChild(rebuildNotes(item));
   if (cur.ffBanner) f.appendChild(ffBanner(cur));
   if (!fix) {

@@ -39,6 +39,18 @@ button.danger { color: var(--err-bg); border-color: var(--err-bg); }
 .sandhi { font-size: .7rem; color: var(--muted); line-height: 1; }
 .py.t1 { color: var(--t1); } .py.t2 { color: var(--t2); } .py.t3 { color: var(--t3); } .py.t4 { color: var(--t4); } .py.t5 { color: var(--t5); }
 .no-tone .py { color: inherit; }
+.shapes { display: inline-flex; gap: .1rem .55rem; flex-wrap: wrap; font-size: 1.2rem; }
+.shape { display: block; }
+.shape .guide { stroke: var(--line); stroke-width: 1; }
+.shape .line { fill: none; stroke: currentColor; stroke-width: 3.5; stroke-linecap: round; stroke-linejoin: round; }
+.shape.t1 { color: var(--t1); } .shape.t2 { color: var(--t2); } .shape.t3 { color: var(--t3); } .shape.t4 { color: var(--t4); } .shape.t5 { color: var(--t5); }
+.no-tone .shape { color: inherit; }
+@media (prefers-reduced-motion: no-preference) {
+  .shape .line { stroke-dasharray: 1; animation: draw .6s linear both; }
+  @keyframes draw { from { stroke-dashoffset: 1; visibility: hidden; } 1% { visibility: visible; } to { stroke-dashoffset: 0; } }
+}
+.hook { margin: .5rem 0; }
+.hook-text { overflow-wrap: anywhere; margin-bottom: .3rem; }
 .gloss { font-size: 1.15rem; margin: .2rem 0; }
 .small { font-size: .85rem; }
 .sentence { background: var(--card); border: 1px solid var(--line); border-radius: .9rem; padding: 1rem; margin: .5rem 0; }

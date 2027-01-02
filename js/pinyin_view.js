@@ -1,6 +1,7 @@
 // DOM builders for tone-coloured pinyin with sandhi marks. Display only: pinyin, tones and sandhi come from
 // fields computed on the laptop (item.syl, item.sandhi, sentence.tokens); nothing is derived here. textContent only.
-//   toneClass(t) / pinyinView(item) / sentenceView(sentence)  (hanzi in tone colours, pinyin with sandhi, English)
+//   toneClass(t) / pinyinView(item, above?) / sentenceView(sentence)  (hanzi in tone colours, pinyin with sandhi, English)
+//   above(i) -> a node put over syllable i (S15: its pitch line), or nothing
 
 export function toneClass(t) {
   return t >= 1 && t <= 4 ? 't' + t : 't5';
@@ -15,13 +16,14 @@ function span(cls, text) {
 
 // item.syl = [{s, t}], item.sandhi = [{i, rule, from, to}]. Written pinyin stays as in `syl`;
 // a small "→2" / "→4" sits under the syllable `i` that changes its spoken tone.
-export function pinyinView(item) {
+export function pinyinView(item, above = null) {
   const root = document.createElement('div');
   root.className = 'pinyin';
   const marks = new Map();
   for (const sd of item.sandhi || []) marks.set(sd.i, sd);
   (item.syl || []).forEach((syl, i) => {
     const cell = span('syl', '');
+    if (above) cell.appendChild(above(i));
     cell.appendChild(span('py ' + toneClass(syl.t), syl.s));
     const sd = marks.get(i);
     if (sd) {
