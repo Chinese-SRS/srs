@@ -127,6 +127,7 @@ function update(r, t) {
 }
 
 export function applyTrial(state, p, ts) {
+  if (p.retry) return; // S21: asked again right after the answer was shown
   const failed = new Set(p.fail_tags || []);
   for (const tag of p.tags || []) {
     if (!/^(tone|init|final)\./.test(tag)) continue;

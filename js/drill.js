@@ -4,13 +4,16 @@
 //   drillState(id, events) -> {step, steps, passed, n, rate}   steps: 1 one voice, 2 every voice, 3 (tones) inside two-syllable
 //        words. A step is passed when 20 answers in a row of it are >= 85% right (chance is 50%). rate = the last 20
 //        answers of this drill at any step, null before the first. Derived from tone_trial events only.
-//   drillSource(id, {words, pairs, partnerWords?, step, rand}) -> {next() -> trial | null}   endless; null = no audio for it
+//   drillSource(id, {words, pairs, partnerWords?, step, rand, missed?}) -> {next() -> trial | null}   endless; null = no audio
+//        for it. `missed` = missedPairs(events): those pairs come up more, each about HOT_EACH of the trials, together <= HOT_MAX
 //        trial: as pairTrial / disyllableTrial of tone_block.js, with {drill, step}, no hanzi on the options, and one voice
 //        that both sides have
+//   drillMissed(id, {words, pairs, partnerWords?, missed}) -> [{a, b, need}]   the pairs still owed, most first; as drillSample
 //   drillSample(id, {words, pairs, partnerWords?}) -> {a, b} | null   one pair in one voice: {word, syl, clip}
 //   focusDrill(events) -> tone drill id | null: 2-3 until it is passed, then the tone pair he mixes up most
 import { toneWords, markSyl, baseSyl, alsoHeard, soloVoice, VOICE_SINGLE } from './tone_block.js';
 import { splitSyl } from './ipa.js';
+import { pairKey, patternKey, pickByNeed } from './missed.js';
 import { normTone } from './tags.js';
 import { defaultRand } from './util.js';
 
@@ -19,6 +22,8 @@ export const DRILL_PASS = 0.85;
 export const DRILL_LENGTH = 20;
 const FOCUS_ERRORS = 3; // mix-ups among the last FOCUS_LAST block trials that make another tone pair the focus
 const FOCUS_LAST = 200;
+export const HOT_EACH = 0.12; // a missed pair is about 2 of the 20 questions: more would teach the recording, not the sound
+export const HOT_MAX = 0.5;
 const MIN_VARIED = 3; // step 2 uses only pairs with several voices when there are this many of them
 
 const P = { ap: 'alveolo-palatal', re: 'retroflex', al: 'alveolar' };
@@ -40,7 +45,8 @@ export function drillState(id, events = []) {
   const d = drillById(id);
   const steps = d && d.group === 'tone' ? 3 : 2;
   // S20: one-syllable tone answers given to a computer voice do not count, its tones were too blurred
-  const mine = events.filter((e) => e.type === 'tone_trial' && e.payload && e.payload.drill === id
+  // S21: a retry comes minutes after its answer was shown, so it does not count either
+  const mine = events.filter((e) => e.type === 'tone_trial' && e.payload && e.payload.drill === id && !e.payload.retry
     && !(steps === 3 && e.payload.step < 3 && /^zh-/.test(e.payload.voice || ''))).sort(byTime);
   let step = 1; let passed = false; let buf = [];
   for (const { payload: p } of mine) {
@@ -106,7 +112,7 @@ function wordTrials(d, words) {
   return out;
 }
 
-export function drillSource(id, { words = [], pairs = [], partnerWords = [], step = 1, rand = defaultRand }) {
+export function drillSource(id, { words = [], pairs = [], partnerWords = [], step = 1, rand = defaultRand, missed = new Map() }) {
   const d = drillById(id);
   if (!d) return { next: () => null };
   const inWords = step >= 3 && d.group === 'tone' ? wordTrials(d, words) : [];
@@ -119,6 +125,14 @@ export function drillSource(id, { words = [], pairs = [], partnerWords = [], ste
     const varied = list.filter((p) => p.voices.length > 1);
     if (varied.length >= MIN_VARIED) list = varied;
   }
+  const owed = (key) => missed.get(key) || 0;
+  // the contrast first, then the words: homophones (市 事 是...) must not make one contrast most of a drill
+  const groups = new Map();
+  for (const p of list) { const k = pairKey(...p.sides); groups.set(k, [...(groups.get(k) || []), p]); }
+  const keys = [...groups.keys()];
+  const hotKeys = keys.map((k) => ({ e: k, need: owed(k) })).filter((h) => h.need);
+  const hotWords = inWords.map((x) => ({ e: x, need: owed(patternKey(...x.tones)) })).filter((h) => h.need);
+  const hotShare = Math.min(HOT_MAX, HOT_EACH * (useWords ? 2 * new Set(hotWords.map((h) => patternKey(...h.e.tones))).size : hotKeys.length));
   let bag = []; let last = null;
   const nextSide = () => { if (!bag.length) bag = shuffle([0, 0, 0, 1, 1, 1], rand); return bag.pop(); };
   const fresh = (all, key) => { const x = all.filter((e) => key(e) !== last); return x.length ? x : all; };
@@ -127,20 +141,23 @@ export function drillSource(id, { words = [], pairs = [], partnerWords = [], ste
     const tag = { drill: id, step };
     if (useWords) {
       const side = nextSide();
-      const x = pickOne(fresh(inWords.filter((e) => e.side === side), (e) => e.word.id), rand);
+      const hot = hotWords.filter((h) => h.e.side === side && h.e.word.id !== last);
+      const x = hot.length && rand() < hotShare ? pickByNeed(hot, rand).e
+        : pickOne(fresh(inWords.filter((e) => e.side === side), (e) => e.word.id), rand);
       last = x.word.id;
       const options = x.tones.map((tones) => option(x.word.syl.map((s, i) => ({ s: markSyl(baseSyl(s.s), tones[i]), t: tones[i] }))));
       return { kind: 'disyllable', contrast: null, item_id: x.word.id, word: x.word, options, answer: side, ...tag };
     }
     if (!list.length) return null;
     const side = nextSide();
-    const p = pickOne(fresh(list, (e) => e), rand);
-    last = p;
+    const hot = hotKeys.filter((h) => h.e !== last);
+    last = hot.length && rand() < hotShare ? pickByNeed(hot, rand).e : pickOne(fresh(keys, (k) => k), rand);
+    const p = pickOne(groups.get(last), rand);
     const voice = pickOne(p.voices, rand);
     const sides = p.sides.map((w) => oneVoice(w, voice));
     return {
       kind: 'pair', contrast: d.group === 'tone' ? 'tone' : kindOf(d), syl_index: 0, item_id: sides[side].id,
-      word: sides[side], other: sides[1 - side], options: sides.map((w) => option(w.syl)), answer: side, ...tag,
+      word: sides[side], other: sides[1 - side], options: sides.map((w) => option(w.syl)), answer: side, from: p, ...tag,
     };
   }
   return { next };
@@ -149,15 +166,31 @@ export function drillSource(id, { words = [], pairs = [], partnerWords = [], ste
 // the tag the laptop's minimal pairs carry (j, q and x are one group there)
 const kindOf = (d) => ('jqx'.includes(d.a) && 'jqx'.includes(d.b) ? 'init.j-q-x' : d.id);
 
+function sample(p, voice) {
+  const side = (w) => ({ word: w, syl: w.syl, clip: w.tone_clips[voice] });
+  return { a: side(p.sides[0]), b: side(p.sides[1]) };
+}
+
+export function drillMissed(id, { missed = new Map(), ...data }) {
+  const d = drillById(id);
+  const seen = new Set();
+  const out = [];
+  for (const p of d ? pairsOf(d, data) : []) {
+    const key = pairKey(...p.sides);
+    if (!missed.get(key) || seen.has(key)) continue; // homophones: one row
+    seen.add(key);
+    out.push({ ...sample(p, soloVoice(p.voices) || p.voices[0]), need: missed.get(key) });
+  }
+  return out.sort((x, y) => y.need - x.need);
+}
+
 export function drillSample(id, data) {
   const d = drillById(id);
   const list = d ? pairsOf(d, data) : [];
   const solo = soloVoice(list.flatMap((x) => x.voices));
   const p = list.find((x) => x.voices.includes(solo)) || list[0];
   if (!p) return null;
-  const voice = solo || p.voices[0];
-  const side = (w) => ({ word: w, syl: w.syl, clip: w.tone_clips[voice] });
-  return { a: side(p.sides[0]), b: side(p.sides[1]) };
+  return sample(p, solo || p.voices[0]);
 }
 
 const MARK = { '\u0304': 1, '\u0301': 2, '\u030c': 3, '\u0300': 4 };

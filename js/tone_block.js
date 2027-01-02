@@ -12,6 +12,11 @@
 //        duo?=null (meta `duo`), history?=[] (stored tone_trial events), focus?=null ({next() -> trial|null}: a drill of
 //        drill.js that gets FOCUS_SHARE of the trials; its answers never count towards a level)})
 //        -> {next(), answer(index, rtMs), done(), drain(), summary(), accuracy(), current(), levels()}
+//   S21 (docs/S21_missed_pairs.md): `retry` = a missed contrast comes back RETRY_GAPS questions later as a two-way question,
+//        either side (a word of the same two patterns for two-syllable words); a missed retry comes back once more, at most
+//        RETRY_TRIES in all for one miss, never next to the same contrast. In a `plan` they are extra questions, at most RETRY_EXTRA; total() = the plan's length now.
+//        Payload {retry: true}, context 'drill'. `missed` = missedPairs(events): half of the minimal pairs and HOT_WORDS
+//        of the one- and two-syllable questions come from those (not every mix-up has a recorded pair).
 //   S12 levels (only with `duo` and without `plan`; else the 30/50/20 block of before):
 //        L1 single tones, L2 two-syllable pairs, L3 Duolingo words of 1-2 syllables (needs DUO_MIN = 12 of them), L4 tone
 //        changes (kind 'sandhi': the answer is what is HEARD, item.spoken_syl; tags tone.sandhi.33|bu|yi only). L1, L2
@@ -33,6 +38,7 @@
 // Planner check: `fail_tags` is added to the tone_trial payload (which of `tags` this trial failed).
 import { trialTags, itemTags, normTone, toneTags, createTagState, applyTrial, statsList, weakSet, singleSet } from './tags.js';
 import { lapsePattern } from './ladder.js';
+import { pairKey, pickByNeed, owedSounds, soundOf } from './missed.js';
 import { uuidv7, defaultRand } from './util.js';
 
 export const VOICE_REAL = 'real-ChenWang';
@@ -45,6 +51,12 @@ export const LEVEL_PASS = 0.85;
 export const NEWEST_SHARE = 0.6;
 export const DUO_MIN = 12;
 export const FOCUS_SHARE = 0.4;
+export const RETRY_GAPS = [3, 8];
+export const RETRY_EXTRA = 12;
+const RETRY_TRIES = 3;
+const RETRY_MIN_GAP = 2; // never straight after the answer was shown
+const HOT_PAIRS = 0.5;
+const HOT_WORDS = 0.25;
 const WEAK_TONE = 1.5; // a weak tone is asked this much more often than another: never so often that it gives itself away
 const DAY = 86400000;
 
@@ -251,7 +263,9 @@ export function pairTrial(pair, byId, rand = defaultRand) {
 export function createToneBlock({
   words = [], partnerWords = [], pairs = [], stats = [], lapse = new Set(), rand = defaultRand, now = Date.now,
   minutes = 5, device = 'phone', context = 'block', plan = null, duo = null, history = [], focus = null,
+  retry = false, missed = new Map(),
 }) {
+  plan = plan && plan.slice(); // retries are put into it
   const pool = toneWords(words);
   // a pair side may be an item with only its word clip (Xiaoxiao)
   // (not one whose tone clips are still to be downloaded: it waits for them)
@@ -269,6 +283,9 @@ export function createToneBlock({
   const pending = [];
   const byPair = new Map();
   let cur = null; let n = 0; let right = 0; let planAt = 0; let lastItem = null;
+  const hotSounds = owedSounds(missed);
+  let lastKey = null; // the contrast just asked
+  let owed = []; let extra = 0; // retries: [{due, t}] of a timed block; how many a plan got
 
   const eligible = {
     single: pool.filter((w) => w.syl.length === 1 && w.syl[0].t >= 1 && w.syl[0].t <= 4),
@@ -338,7 +355,81 @@ export function createToneBlock({
     return of(list).length ? of(list) : of(all);
   }
 
+  const contrastOf = (t) => (t && (t.kind === 'pair' ? pairKey(t.word, t.other)
+    : t.kind === 'disyllable' && t.options.length === 2 ? t.options.map((o) => pattern(o.syl)).sort().join('|') : null));
+
+  const pairOf = ([a, b], voices) => {
+    const side = rand() < 0.5 ? 0 : 1;
+    const only = (w) => (voices ? { ...w, tone_clips: Object.fromEntries(voices.map((v) => [v, w.tone_clips[v]])) } : w);
+    const two = [only(a), only(b)];
+    return {
+      kind: 'pair', contrast: 'tone', syl_index: 0, item_id: two[side].id, word: two[side], other: two[1 - side],
+      options: two.map((w) => ({ label: w.syl.map((x) => x.s).join(' '), syl: w.syl })), answer: side,
+    };
+  };
+
+  // the two-way question a miss brings back; null when the mix-up was not between two sounds
+  function retryOf(t, choice, wrong) {
+    const tag = { retry: true, chain: t.chain || { n: 0 }, ...(t.drill ? { drill: t.drill, step: t.step } : {}) };
+    if (t.kind === 'pair') {
+      const sides = t.from ? t.from.sides : [t.word, t.other];
+      const voices = t.from ? [pickOne(t.from.voices, rand)] : null;
+      return { ...pairOf(sides, voices), contrast: t.contrast, syl_index: t.syl_index, ...(t.from ? { from: t.from } : {}), ...tag };
+    }
+    const picked = t.options[choice].syl;
+    if (t.kind === 'single') {
+      const want = [t.word.syl[0].t, picked[0].t];
+      const two = usablePairs.filter((p) => p.kind === 'tone').map((p) => [byId.get(p.a), byId.get(p.b)])
+        .filter((s) => s[0].syl.length === 1 && want.includes(s[0].syl[0].t) && want.includes(s[1].syl[0].t));
+      const same = two.filter((s) => s.every((w) => baseSyl(w.syl[0].s) === baseSyl(t.word.syl[0].s)));
+      const list = same.length ? same : two; // no such pair: the same two tones on another syllable
+      return list.length ? { ...pairOf(pickOne(list, rand)), ...tag } : null;
+    }
+    if (t.kind !== 'disyllable' || wrong.length !== 1) return null;
+    // the same word would have the same answer again: another word, of either pattern
+    const pats = [t.word.syl, picked].map((syl) => syl.map((x) => normTone(x.t)));
+    const fits = [0, 1].map((i) => eligible.disyllable.filter((w) => w.id !== t.word.id && pattern(w.syl) === pats[i].join('-') && !alsoHeard(w, pats[1 - i])));
+    if (!fits[0].length || !fits[1].length || pats.some((p) => p.join('-') === '3-3')) return null;
+    const side = rand() < 0.5 ? 0 : 1;
+    const word = pickOne(fits[side], rand);
+    const options = pats.map((p) => {
+      const syl = word.syl.map((x, i) => ({ s: markSyl(baseSyl(x.s), p[i]), t: p[i] }));
+      return { label: syl.map((x) => x.s).join(' '), syl };
+    });
+    const flip = rand() < 0.5; // the right pattern of the first question is not always on the left
+    return { kind: 'disyllable', contrast: null, item_id: word.id, word, options: flip ? options.reverse() : options, answer: flip ? 1 - side : side, ...tag };
+  }
+
+  function owe(t, choice, wrong) {
+    let least = 0;
+    let chain = t.chain; // the retries of one miss share a count
+    for (const gap of t.retry ? RETRY_GAPS.slice(0, 1) : RETRY_GAPS) {
+      if (chain && chain.n >= RETRY_TRIES) return;
+      const r = retryOf(t, choice, wrong);
+      if (!r) return;
+      chain = chain || r.chain;
+      r.chain = chain;
+      if (!plan) { if (owed.length < RETRY_EXTRA) { owed.push({ due: n + gap, t: r }); chain.n++; } continue; }
+      const key = contrastOf(r);
+      let at = Math.min(planAt + gap - 1, plan.length);
+      while (at < plan.length && (contrastOf(plan[at]) === key || contrastOf(plan[at - 1]) === key)) at++;
+      if (contrastOf(plan[at - 1]) === key) return;
+      if (extra >= RETRY_EXTRA || at - planAt < least + RETRY_MIN_GAP) return; // no room left: it is asked more next time
+      plan.splice(at, 0, r);
+      extra++;
+      chain.n++;
+      least = at - planAt;
+    }
+  }
+
+  function dueRetry() {
+    const at = owed.findIndex((o) => o.due <= n + 1 && o.t.item_id !== lastItem && contrastOf(o.t) !== lastKey);
+    return at < 0 ? null : owed.splice(at, 1)[0].t;
+  }
+
   function draw() {
+    const again = dueRetry();
+    if (again) return { ...again, pool: 'retry' };
     if (focus && rand() < FOCUS_SHARE) {
       let t = focus.next();
       for (let i = 0; t && t.item_id === lastItem && i < 5; i++) t = focus.next(); // not the word just revealed
@@ -352,13 +443,19 @@ export function createToneBlock({
     const name = x < POOL.weak ? 'weak' : x < POOL.weak + POOL.lapse ? 'lapse' : 'random';
     const b = buckets(kind, from[kind]);
     let list = b[name].length ? b[name] : b.random; // an empty pool's share goes to the random pool
+    if (kind !== 'pair' && kind !== 'sandhi' && hotSounds.size && rand() < HOT_WORDS) {
+      const owing = from[kind].filter((w) => hotSounds.has(soundOf(w)));
+      if (owing.length) list = owing;
+    }
     if (kind === 'single') {
       const other = (l) => l.filter((w) => w.id !== lastItem);
       list = toneFirst(other(list), other(b.random).length ? other(b.random) : b.random);
     }
     const isLast = (e) => (kind === 'pair' ? e.a === lastItem || e.b === lastItem : e.id === lastItem);
     if (list.some((e) => !isLast(e))) list = list.filter((e) => !isLast(e));
-    const e = pickOne(list, rand);
+    const hot = kind === 'pair' ? from.pair.filter((e) => !isLast(e))
+      .map((e) => ({ e, need: missed.get(pairKey(byId.get(e.a), byId.get(e.b))) || 0 })).filter((h) => h.need) : [];
+    const e = hot.length && rand() < HOT_PAIRS ? pickByNeed(hot, rand).e : pickOne(list, rand);
     let t;
     if (kind === 'pair') t = pairTrial(e, byId, rand);
     else if (kind === 'single') t = singleTrial(e);
@@ -396,6 +493,7 @@ export function createToneBlock({
     t.clip = t.word.tone_clips[t.voice];
     t.n = ++n;
     lastItem = t.item_id;
+    lastKey = contrastOf(t);
     cur = t;
     return t;
   }
@@ -434,17 +532,19 @@ export function createToneBlock({
       : trialTags(t.word.syl, t.contrast, wrong, tested(t));
     const ts = now();
     const payload = {
-      context: t.drill ? 'drill' : context, // two answers only: kept out of the four-way statistics
+      context: t.drill || t.retry ? 'drill' : context, // two answers only: kept out of the four-way statistics
       item_id: t.item_id, kind: t.kind, contrast: t.contrast, voice: t.voice,
       options: t.options.map((o) => o.label), choice: t.options[choice] ? t.options[choice].label : null,
       correct, wrong_syllables: wrong, tags, fail_tags, rt_ms: Math.max(0, Math.round(rtMs)),
       ...(t.level ? { level: t.level } : {}),
       ...(t.drill ? { drill: t.drill, step: t.step } : {}),
+      ...(t.retry ? { retry: true } : {}),
     };
     const event = { id: uuidv7(ts, rand), device, ts, type: 'tone_trial', payload };
     pending.push(event);
     applyTrial(tagState, payload, ts);
     levelState.apply(payload);
+    if (retry && !correct && t.options[choice]) owe(t, choice, wrong);
     if (correct) right++;
     const prefix = { single: 'tone.single.', disyllable: 'tone.pair.', sandhi: 'tone.sandhi.' }[t.kind];
     const groups = prefix ? tags.filter((x) => x.startsWith(prefix)) : [];
@@ -463,6 +563,7 @@ export function createToneBlock({
     next, answer,
     current: () => cur,
     levels: () => (levelled ? { open: levelState.open(available), current: (cur && cur.level) || null } : null),
+    total: () => (plan ? plan.length : null),
     done: () => timeUp() || (!!plan && planAt >= plan.length && !cur),
     drain: () => pending.splice(0),
     summary: () => ({ n: n - (cur ? 1 : 0), correct: right, msLeft: Math.max(0, start + minutes * 60000 - now()) }),

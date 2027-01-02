@@ -284,3 +284,5 @@ table.grid td span { display: block; font-size: 11px; }
 .ipa { font-family: "Noto Sans", "Helvetica Neue", "Segoe UI", sans-serif; font-weight: 500; font-size: 19px; color: var(--muted); white-space: nowrap; }
 .drilltop { display: flex; justify-content: space-between; gap: 12px; align-items: baseline; }
 .rowcard .txt > .small { display: block; }
+.missedpair { display: flex; align-items: center; justify-content: center; gap: 4px; padding-left: 4px; padding-right: 4px; }
+.missedpair .py { font-size: 18px; }

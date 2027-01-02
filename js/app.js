@@ -25,7 +25,8 @@ import { icon, withIcon, flame, waves, confetti, panda } from './icons.js';
 import { streak } from './streak.js';
 import { duoPace } from './duo_pace.js';
 import { ipa, INITIAL, TONE_LETTER } from './ipa.js';
-import { DRILLS, DRILL_LENGTH, drillById, drillState, drillSource, drillSample, focusDrill } from './drill.js';
+import { DRILLS, DRILL_LENGTH, drillById, drillState, drillSource, drillSample, drillMissed, focusDrill } from './drill.js';
+import { missedPairs } from './missed.js';
 import { uuidv7, clampInt, parseClock } from './util.js';
 import { pinyinView, sentenceView } from './pinyin_view.js';
 import { unlock, BadPassphrase } from './crypt.js';
@@ -600,7 +601,7 @@ let unsaved = 0;
 function countTrial() { if (++unsaved >= 10) { unsaved = 0; flushTrials(); } }
 
 // the inputs of a sound drill at the step he has reached; null without a drill
-const drillData = () => ({ words: ui.s6.audible, pairs: ui.s6.pairs, partnerWords: ui.s6.audiblePartners });
+const drillData = () => ({ words: ui.s6.audible, pairs: ui.s6.pairs, partnerWords: ui.s6.audiblePartners, missed: missedPairs(ui.s6.trials) });
 const source = (id) => (id ? drillSource(id, { ...drillData(), step: drillState(id, ui.s6.trials).step }) : null);
 
 const toneLabel = () => `Tone \u00b7 ${settings.tone_min} min`;
@@ -611,6 +612,7 @@ function startTone() {
   const block = createToneBlock({
     words: d.audible, partnerWords: d.audiblePartners, pairs: d.pairs, stats: d.stats, lapse: d.lapse,
     now, minutes: settings.tone_min, device, duo: d.duo, history: d.trials, focus: source(focusDrill(d.trials)),
+    retry: true, missed: missedPairs(d.trials),
   });
   const trial = block.next();
   if (!trial) { ui.msg = 'No tone audio yet.'; ui.view = 'home'; render(); return; }
@@ -627,11 +629,11 @@ function startDrill(id) {
   const from = source(id);
   const plan = [];
   for (let i = 0; i < DRILL_LENGTH; i++) { const t = from.next(); if (t) plan.push(t); }
-  const block = createToneBlock({ words: ui.s6.audible, stats: ui.s6.stats, plan, now, device, context: 'drill' });
+  const block = createToneBlock({ words: ui.s6.audible, stats: ui.s6.stats, pairs: ui.s6.pairs, plan, now, device, context: 'drill', retry: true });
   const trial = block.next();
   if (!trial) return;
   unsaved = 0;
-  ui.tone = { block, trial, res: null, picked: null, done: null, drill: id, total: plan.length };
+  ui.tone = { block, trial, res: null, picked: null, done: null, drill: id };
   ui.err = null;
   ui.view = 'tone';
   render();
@@ -818,9 +820,9 @@ function viewTone() {
   const left = Math.ceil(sum.msLeft / 1000);
   const bar = el('div', 'topbar');
   bar.appendChild(btn('Stop', 'ghost', finishTone));
-  bar.appendChild(t.drill ? progressBar(sum.n, t.total) : progressBar(settings.tone_min * 60 - left, settings.tone_min * 60));
+  bar.appendChild(t.drill ? progressBar(sum.n, t.block.total()) : progressBar(settings.tone_min * 60 - left, settings.tone_min * 60));
   f.appendChild(bar);
-  const clock = t.drill ? `${t.trial.n} of ${t.total}` : `${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')} left`;
+  const clock = t.drill ? `${t.trial.n} of ${t.block.total()}` : `${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')} left`;
   f.appendChild(el('div', 'muted small mid', `${clock} \u00b7 ${sum.correct}/${sum.n} right`
     + (t.trial.drill ? ` \u00b7 ${drillName(drillById(t.trial.drill))}` : t.trial.level ? ` \u00b7 Level ${t.trial.level}` : '')));
   const sandhi = t.trial.kind === 'sandhi';
@@ -856,6 +858,7 @@ function compareRow(trial) {
 const sideName = (d, x) => (d.group === 'tone' ? `tone ${x}` : x);
 const drillName = (d) => (d.group === 'tone' ? `Tone ${d.a} / ${d.b}` : `${d.a} / ${d.b}`);
 const drillIpa = (d) => [d.a, d.b].map((x) => `[${d.group === 'tone' ? TONE_LETTER[x] : INITIAL[x]}]`).join(' ');
+const MISSED_SHOWN = 6;
 const STEP_NAME = { 1: 'one voice', 2: 'both voices', 3: 'in words' };
 function drillLine(id) {
   const s = drillState(id, ui.s6.trials);
@@ -913,6 +916,17 @@ function viewDrill() {
   });
   f.appendChild(row);
   f.appendChild(el('p', 'muted mid', drillLine(d.id)));
+  const missed = drillMissed(d.id, drillData()).slice(0, MISSED_SHOWN);
+  if (missed.length) {
+    f.appendChild(el('h2', null, 'Missed'));
+    const list = el('div', 'options two');
+    for (const m of missed) {
+      const b = btn('', 'missedpair', () => { player.playSequence([m.a.clip, m.b.clip].map((c) => audio.url(c))); });
+      for (const x of [pinyinSpans(m.a.syl), el('span', 'muted', '/'), pinyinSpans(m.b.syl)]) b.appendChild(x);
+      list.appendChild(b);
+    }
+    f.appendChild(list);
+  }
   f.appendChild(btn(`Start \u00b7 ${DRILL_LENGTH}`, 'coral huge', () => startDrill(d.id)));
   return f;
 }
