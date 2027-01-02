@@ -856,7 +856,7 @@ function compareRow(trial) {
 const sideName = (d, x) => (d.group === 'tone' ? `tone ${x}` : x);
 const drillName = (d) => (d.group === 'tone' ? `Tone ${d.a} / ${d.b}` : `${d.a} / ${d.b}`);
 const drillIpa = (d) => [d.a, d.b].map((x) => `[${d.group === 'tone' ? TONE_LETTER[x] : INITIAL[x]}]`).join(' ');
-const STEP_NAME = { 1: 'one voice', 2: 'all voices', 3: 'in words' };
+const STEP_NAME = { 1: 'one voice', 2: 'both voices', 3: 'in words' };
 function drillLine(id) {
   const s = drillState(id, ui.s6.trials);
   const step = s.passed ? 'passed' : `step ${s.step} of ${s.steps}: ${STEP_NAME[s.step]}`;
@@ -1418,7 +1418,7 @@ function dashboardPanels(d) {
   out.push(panel('Weak tags per day', ...d.weak_trend.filter((x) => x.weak !== null)
     .map((x) => barLine(shortDay(x.day), x.weak, worst, String(x.weak)))));
   out.push(panel('Tone pairs by voice (28 d)', ...(d.tone_pairs.length
-    ? d.tone_pairs.map((r) => barLine(`${r.pair} ${r.voice.replace(/^zh-CN-|Neural$/g, '')}`, r.pass, r.n, pct(r)))
+    ? d.tone_pairs.map((r) => barLine(`${r.pair} ${r.voice.replace(/^zh-CN-|^real-|Neural$/g, '').replace('nW', 'n W').replace('eT', 'e T')}`, r.pass, r.n, pct(r)))
     : [el('p', 'muted', 'No tone trials yet.')])));
   out.push(panel('L4 pass rate (28 d)', textLine('L4', pct(d.l4))));
   const c = d.coach;
@@ -2579,6 +2579,14 @@ function viewSettings() {
   f.appendChild(btn('Pasted texts', 'big', openPastes));
   f.appendChild(mockSection());
   f.appendChild(syncSection());
+  const credit = el('p', 'muted', 'Real voices: Chen Wang and Yue Tan, ');
+  const src = el('a', null, 'Audio-CMN');
+  src.href = 'https://github.com/hugolpz/audio-cmn';
+  const lic = el('a', null, 'CC BY-SA 4.0');
+  lic.href = 'https://creativecommons.org/licenses/by-sa/4.0/';
+  for (const x of [src, lic]) { x.target = '_blank'; x.rel = 'noopener noreferrer'; }
+  for (const x of [src, el('span', null, ', '), lic, el('span', null, ', trimmed and leveled.')]) credit.appendChild(x);
+  f.appendChild(credit);
   const dev = el('div', 'stack dev');
   const retake = btn('Retake placement (dev)', null, openPlacement);
   if (!ui.s6 || ui.s6.realReview) retake.disabled = true; // seeds are history once a real review exists

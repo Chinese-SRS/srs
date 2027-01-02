@@ -1,5 +1,5 @@
 // tone_block.js - daily tone block (design 8.4) and the trial makers placement Part B reuses. No DOM, no clock of its own. API:
-//   VOICE_SINGLE = 'zh-CN-XiaoxiaoNeural';  MIX (30/50/20), POOL (50/30/20)
+//   VOICE_REAL = 'real-ChenWang';  VOICE_SINGLE = 'zh-CN-XiaoxiaoNeural';  soloVoice(voices) -> the one voice to start with;  MIX (30/50/20), POOL (50/30/20)
 //   markSyl(s, tone) -> the syllable's own letters carrying `tone` (0/5 = no mark);  baseSyl(s) -> toneless letters
 //   toneWords(list) -> words usable in tone trials: tone_clips present, every syllable has a tone, no sandhi
 //   playableWords(list, has) -> copies without the clips has(clipId) rejects (tone_clips and clips.v1); a word left
@@ -35,7 +35,9 @@ import { trialTags, itemTags, normTone, toneTags, createTagState, applyTrial, st
 import { lapsePattern } from './ladder.js';
 import { uuidv7, defaultRand } from './util.js';
 
+export const VOICE_REAL = 'real-ChenWang';
 export const VOICE_SINGLE = 'zh-CN-XiaoxiaoNeural';
+export const soloVoice = (have) => [VOICE_REAL, VOICE_SINGLE].find((v) => have.includes(v)) || null;
 export const MIX = { single: 0.3, disyllable: 0.5, pair: 0.2 };
 export const POOL = { weak: 0.5, lapse: 0.3, random: 0.2 };
 export const LEVEL_WINDOW = 20;
@@ -110,6 +112,7 @@ export function playableWords(list, has) {
     if (w.tone_clips) {
       const left = Object.entries(w.tone_clips).filter(([, id]) => has(id));
       out.tone_clips = left.length ? Object.fromEntries(left) : undefined;
+      if (!left.length) out.tone_wait = true;
     }
     if (w.clips && w.clips.v1 && !has(w.clips.v1)) out.clips = { ...w.clips, v1: null };
     return out;
@@ -251,7 +254,8 @@ export function createToneBlock({
 }) {
   const pool = toneWords(words);
   // a pair side may be an item with only its word clip (Xiaoxiao)
-  const sided = words.map((w) => (!w.tone_clips && w.clips && w.clips.v1 ? { ...w, tone_clips: { [VOICE_SINGLE]: w.clips.v1 } } : w));
+  // (not one whose tone clips are still to be downloaded: it waits for them)
+  const sided = words.map((w) => (!w.tone_clips && !w.tone_wait && w.clips && w.clips.v1 ? { ...w, tone_clips: { [VOICE_SINGLE]: w.clips.v1 } } : w));
   const byId = new Map(toneWords([...partnerWords, ...sided]).map((w) => [w.id, w]));
   const usablePairs = pairs.filter((p) => byId.has(p.a) && byId.has(p.b));
   const tagState = createTagState();
@@ -289,6 +293,8 @@ export function createToneBlock({
   }
   const available = [1, 2, 3, 4].filter((n) => pools[n] && Object.entries(pools[n]).some(([k, v]) => k !== 'pair' && v.length));
   const levelled = available.length > 0;
+  // one-syllable recordings still downloading: level 1 is missing for now, so what is served opens no later level
+  const waiting = !available.includes(1) && words.some((w) => (w.syl || []).length === 1 && w.tone_wait);
 
   function drawLevel() {
     const open = levelState.open(available);
@@ -359,7 +365,7 @@ export function createToneBlock({
     else if (kind === 'sandhi') t = sandhiTrial(e, rand);
     else t = disyllableTrial(e, pool, rand);
     t.pool = name;
-    if (level) t.level = level;
+    if (level && !waiting) t.level = level;
     return t;
   }
 
@@ -367,10 +373,13 @@ export function createToneBlock({
   const tested = (t) => (t.kind === 'pair' ? t.syl_index || 0 : null);
 
   function voiceFor(t) {
-    const have = Object.keys(t.word.tone_clips);
+    let have = Object.keys(t.word.tone_clips);
+    // both words of a pair in the same voice: a voice only one of them has would give the answer away
+    const shared = t.kind === 'pair' ? have.filter((v) => t.other.tone_clips[v]) : [];
+    if (shared.length) have = shared;
     const single = singleSet(statsList(tagState));
     const tags = t.kind === 'sandhi' ? sandhiTags(t.word) : trialTags(t.word.syl, t.contrast, [], tested(t)).tags;
-    if (tags.some((x) => single.has(x)) && have.includes(VOICE_SINGLE)) return VOICE_SINGLE;
+    if (tags.some((x) => single.has(x)) && soloVoice(have)) return soloVoice(have);
     const min = Math.min(...have.map((v) => used.get(v) || 0));
     return pickOne(have.filter((v) => (used.get(v) || 0) === min), rand);
   }

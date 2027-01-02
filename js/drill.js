@@ -9,7 +9,7 @@
 //        that both sides have
 //   drillSample(id, {words, pairs, partnerWords?}) -> {a, b} | null   one pair in one voice: {word, syl, clip}
 //   focusDrill(events) -> tone drill id | null: 2-3 until it is passed, then the tone pair he mixes up most
-import { toneWords, markSyl, baseSyl, alsoHeard, VOICE_SINGLE } from './tone_block.js';
+import { toneWords, markSyl, baseSyl, alsoHeard, soloVoice, VOICE_SINGLE } from './tone_block.js';
 import { splitSyl } from './ipa.js';
 import { normTone } from './tags.js';
 import { defaultRand } from './util.js';
@@ -39,7 +39,9 @@ const byTime = (a, b) => a.ts - b.ts || (a.id < b.id ? -1 : 1);
 export function drillState(id, events = []) {
   const d = drillById(id);
   const steps = d && d.group === 'tone' ? 3 : 2;
-  const mine = events.filter((e) => e.type === 'tone_trial' && e.payload && e.payload.drill === id).sort(byTime);
+  // S20: one-syllable tone answers given to a computer voice do not count, its tones were too blurred
+  const mine = events.filter((e) => e.type === 'tone_trial' && e.payload && e.payload.drill === id
+    && !(steps === 3 && e.payload.step < 3 && /^zh-/.test(e.payload.voice || ''))).sort(byTime);
   let step = 1; let passed = false; let buf = [];
   for (const { payload: p } of mine) {
     if (passed || p.step !== step) continue;
@@ -61,7 +63,7 @@ function shuffle(a, rand) {
 const pickOne = (a, rand) => a[Math.floor(rand() * a.length)];
 
 // a side may be an item with only its word clip (the one voice)
-const clipsOf = (w) => w.tone_clips || (w.clips && w.clips.v1 ? { [VOICE_SINGLE]: w.clips.v1 } : {});
+const clipsOf = (w) => w.tone_clips || (!w.tone_wait && w.clips && w.clips.v1 ? { [VOICE_SINGLE]: w.clips.v1 } : {});
 const sideOf = (d, w) => { const x = d.group === 'tone' ? w.syl[0].t : splitSyl(w.syl[0].s).ini; return x === d.a ? 0 : x === d.b ? 1 : -1; };
 
 // [{sides: [word of a, word of b], voices}] - one-syllable pairs of this contrast with a voice both sides have
@@ -110,8 +112,9 @@ export function drillSource(id, { words = [], pairs = [], partnerWords = [], ste
   const inWords = step >= 3 && d.group === 'tone' ? wordTrials(d, words) : [];
   const useWords = inWords.some((x) => x.side === 0) && inWords.some((x) => x.side === 1);
   let list = useWords ? [] : pairsOf(d, { words, pairs, partnerWords });
-  if (step === 1 && list.some((p) => p.voices.includes(VOICE_SINGLE))) {
-    list = list.filter((p) => p.voices.includes(VOICE_SINGLE)).map((p) => ({ ...p, voices: [VOICE_SINGLE] }));
+  const solo = soloVoice(list.flatMap((p) => p.voices));
+  if (step === 1 && solo) {
+    list = list.filter((p) => p.voices.includes(solo)).map((p) => ({ ...p, voices: [solo] }));
   } else if (step > 1) {
     const varied = list.filter((p) => p.voices.length > 1);
     if (varied.length >= MIN_VARIED) list = varied;
@@ -149,9 +152,10 @@ const kindOf = (d) => ('jqx'.includes(d.a) && 'jqx'.includes(d.b) ? 'init.j-q-x'
 export function drillSample(id, data) {
   const d = drillById(id);
   const list = d ? pairsOf(d, data) : [];
-  const p = list.find((x) => x.voices.includes(VOICE_SINGLE)) || list[0];
+  const solo = soloVoice(list.flatMap((x) => x.voices));
+  const p = list.find((x) => x.voices.includes(solo)) || list[0];
   if (!p) return null;
-  const voice = p.voices.includes(VOICE_SINGLE) ? VOICE_SINGLE : p.voices[0];
+  const voice = solo || p.voices[0];
   const side = (w) => ({ word: w, syl: w.syl, clip: w.tone_clips[voice] });
   return { a: side(p.sides[0]), b: side(p.sides[1]) };
 }
