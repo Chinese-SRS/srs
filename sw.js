@@ -5,7 +5,7 @@
 // The new worker fetches the whole shell fresh, then waits until the app asks it to take over.
 'use strict';
 
-const SHELL_VERSION = '57010a8d2d4b';
+const SHELL_VERSION = 'a7021939fa0e';
 const PREFIX = 'srs-shell-';
 const CACHE = PREFIX + SHELL_VERSION;
 
@@ -13,6 +13,10 @@ const SHELL = [
   'index.html',
   'app.css',
   'manifest.webmanifest',
+  'img/panda-happy.svg',
+  'img/panda-thinking.svg',
+  'img/panda-oops.svg',
+  'img/panda-celebrate.svg',
   'icons/icon-180.png',
   'icons/icon-192.png',
   'icons/icon-512.png',
@@ -38,6 +42,8 @@ const SHELL = [
   'js/recall.js',
   'js/tone_shape.js',
   'js/hooks.js',
+  'js/icons.js',
+  'js/streak.js',
   'js/rungs.js',
   'js/sched.js',
   'js/sentences.js',
