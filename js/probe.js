@@ -8,6 +8,8 @@
 //   probeOffer({now, items, studied, playable, events, skipped}) -> {kind:'probe', day, band, list:[{item, clip}]} | null
 //   transferOffer({now, items, cards, sentences, reviews, events, playable, skipped}) ->
 //        {kind:'transfer', day, list:[{item, sentence, clip}]} | null
+//   levelOffer({now, items, playable, events, skipped}) -> {kind:'level', day, sizes, list:[{item, clip, band}]} | null
+//        S18: 10 words of each HSK band 1-4, studied or not, one band after another; offered every 28 days
 //   checkEvent(offer, answers[boolean], {id, device, ts}) -> the event; answers may stop short of the list
 //   mockPayload({level, listening, reading, total, date}) -> payload | null   (strings from the form; blank total = sum)
 import { dayKey, weekday } from './day.js';
@@ -18,6 +20,10 @@ export const TRANSFER_EVERY = 14;
 export const TRANSFER_MIN = 5;
 export const TRANSFER_S = 4;
 export const MAX_BAND = 6;
+export const LEVEL_EVERY = 28;
+export const LEVEL_BANDS = [1, 2, 3, 4];
+export const LEVEL_EACH = 10;
+export const LEVEL_MIN = 5; // fewer answers in a band say nothing about it
 
 function seeded(text) {
   let a = 2166136261;
@@ -109,10 +115,38 @@ export function transferOffer({
   return list.length >= TRANSFER_MIN ? { kind: 'transfer', day, list } : null;
 }
 
+export function levelOffer({ now, items, playable, events = [], skipped = null }) {
+  const day = dayKey(now);
+  if (skipped && daysBetween(skipped, day) < 7) return null;
+  // one stopped too early to give an estimate only waits until tomorrow
+  if (events.some((e) => e.type === 'level' && daysBetween(e.payload.day, day) < (e.payload.est === null ? 1 : LEVEL_EVERY))) return null;
+  const rand = seeded(`level:${day}`);
+  const sizes = {};
+  const picks = LEVEL_BANDS.map((band) => {
+    const all = items.filter((i) => i.kind === 'word' && i.hsk_new === band);
+    sizes[band] = all.length;
+    return shuffled(all.filter((i) => i.status !== 'suspended' && i.clips && i.clips.v1 && playable(i.clips.v1)), (i) => i.id, rand)
+      .slice(0, LEVEL_EACH).map((item) => ({ item, clip: item.clips.v1, band }));
+  });
+  if (picks.some((p) => p.length < LEVEL_EACH)) return null;
+  const list = Array.from({ length: LEVEL_EACH }, (_, k) => picks.map((p) => p[k])).flat();
+  return { kind: 'level', day, sizes, list };
+}
+
+function levelPayload(offer, answers, day) {
+  const bands = LEVEL_BANDS.map((band) => {
+    const got = answers.filter((_, k) => offer.list[k].band === band);
+    return { band, n: got.length, known: got.filter(Boolean).length, size: offer.sizes[band] };
+  });
+  const est = bands.every((b) => b.n >= LEVEL_MIN) ? Math.round(bands.reduce((a, b) => a + (b.known / b.n) * b.size, 0)) : null;
+  return { day, bands, est };
+}
+
 export function checkEvent(offer, answers, { id, device, ts }) {
   const n = answers.length;
   const known = answers.filter(Boolean).length;
   const day = dayKey(ts); // the study day it was answered on, not the day the offer was built
+  if (offer.kind === 'level') return { id, device, ts, type: 'level', payload: levelPayload(offer, answers, day) };
   const asked = offer.list.slice(0, n);
   const payload = offer.kind === 'probe'
     ? { day, band: offer.band, n, known }

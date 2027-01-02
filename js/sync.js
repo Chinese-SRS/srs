@@ -167,7 +167,7 @@ function duoFields(d) {
 const int = (lo, hi) => (v) => Number.isInteger(v) && v >= lo && v <= hi;
 const flag = (v) => typeof v === 'boolean';
 const SETTING_CHECKS = {
-  new_per_day: int(0, 50), recall_per_day: int(0, 25), budget_min: int(5, 240), probable_per_day: int(0, 100), tone_min: int(3, 12),
+  new_per_day: int(0, 50), recall_per_day: int(0, 25), budget_min: int(5, 240), probable_per_day: int(0, 100), tone_min: int(3, 18),
   zero_new_weekday: (v) => v === null || int(0, 6)(v), tone_colors: flag, fuzz: flag,
   cloze_input: (v) => v === 'pick' || v === 'typed', weak_rank: (v) => weakRank(v) === v,
 };

@@ -45,7 +45,8 @@ import {
 } from './dashboard.js';
 import { spokenSyl, contours, shapeSvg, shapeRow, redraw } from './tone_shape.js';
 import { foldHooks, countMisses, asksHook, cleanHook, HOOK_MAX } from './hooks.js';
-import { probeOffer, transferOffer, checkEvent, mockPayload } from './probe.js';
+import { probeOffer, transferOffer, levelOffer, checkEvent, mockPayload } from './probe.js';
+import { weekKey, tuneWeek, tuneEvents, undone, goal } from './tuner.js';
 
 const APP_VER = 'S7-dev';
 const DB_NAME = 'mandarin_srs';
@@ -140,6 +141,7 @@ function makeSession() {
   const p = sessionChain.then(async () => {
     await initScheduler(false);
     await pickAudio();
+    await tuneUp(); // before the session: it reads the settings
     const stats = await updateTagStats(); // before start(): it reads the focus tags
     const next = createSession({ store, sched, audio, now, settings, device, appVer: APP_VER });
     const home = await next.start();
@@ -151,6 +153,37 @@ function makeSession() {
   });
   sessionChain = p.catch(() => {});
   return p;
+}
+
+// S18: once a week his results change at most two settings; Home says what and why, with Undo
+async function tuneUp() {
+  ui.tune = null;
+  if (await store.getMeta('restore_pending')) return; // his own settings are not back yet
+  const tunes = await store.eventsByType('tune');
+  let last = tunes[tunes.length - 1] || null;
+  const types = ['settings', 'introduce', 'tone_trial', 'probe'];
+  if (!last || last.payload.week !== weekKey(now())) {
+    const [reviews, ...lists] = await Promise.all([store.allReviews(), ...types.map((t) => store.eventsByType(t))]);
+    const tune = tuneWeek({ now: now(), settings, reviews, events: [...tunes, ...lists.flat()] });
+    if (tune) {
+      const events = tuneEvents(tune, { id: () => uuidv7(now(), Math.random), device, ts: now() });
+      await store.commitBatch({ events });
+      last = events[0];
+    }
+  }
+  if (!last) return;
+  const log = await store.eventsByType('settings');
+  // the event is the truth: a tune-up or an Undo whose settings were not saved (the app was closed in between) is finished now
+  const latest = new Map(log.map((e) => [e.payload.key, e.payload]));
+  const next = {};
+  for (const [key, p] of latest) {
+    if (p.ref === last.id && validSetting(key, p.value) && settings[key] !== p.value) next[key] = p.value;
+  }
+  if (Object.keys(next).length) {
+    await store.setMeta('settings_user', Object.assign({}, await store.getMeta('settings_user'), next));
+    settings = Object.assign({}, settings, next);
+  }
+  ui.tune = { ev: last, undone: undone(last, log), seen: (await store.getMeta('tune_seen')) === last.id };
 }
 
 // recompute the weak-spot model (design 8.3) and queue its snapshot for the laptop
@@ -211,13 +244,15 @@ async function loadDuo(cards, reviews) {
 
 // read ahead like the tone block, so the check's Start tap stays synchronous
 async function loadOffers(cards, reviews, intro, playable) {
-  const [probes, transfers, flags, sentences, probeSkipped, transferSkipped] = await Promise.all([
+  const [levels, levelSkipped, probes, transfers, flags, sentences, probeSkipped, transferSkipped] = await Promise.all([
+    store.eventsByType('level'), store.getMeta('level_skipped'),
     store.eventsByType('probe'), store.eventsByType('transfer'), store.eventsByType('flag'), store.allSentences(),
     store.getMeta('probe_skipped'), store.getMeta('transfer_skipped'),
   ]);
   const items = ui.s6.items;
   ui.offersDay = dayKey(now());
   ui.offers = {
+    level: levelOffer({ now: now(), items, playable, events: levels, skipped: levelSkipped }),
     probe: probeOffer({ now: now(), items, studied: ui.s6.have, playable, events: probes, skipped: probeSkipped }),
     transfer: transferOffer({
       now: now(), items, cards, sentences, reviews, playable, skipped: transferSkipped,
@@ -918,7 +953,7 @@ function viewPlacement() {
 }
 
 // ---- listening probe and transfer check (S11): rating only, one event at the end, never a card ----
-const CHECK_TITLE = { probe: 'Listening probe', transfer: 'Transfer check' };
+const CHECK_TITLE = { level: 'Level check', probe: 'Listening probe', transfer: 'Transfer check' };
 
 function startCheck(offer) {
   if (offer.day !== dayKey(now())) { // a button left over from yesterday
@@ -948,7 +983,9 @@ function finishCheck() {
   player.stop();
   if (c.answers.length) {
     const ts = now();
-    watch(store.appendEvent(checkEvent(c.offer, c.answers, { id: uuidv7(ts), device, ts })));
+    const ev = checkEvent(c.offer, c.answers, { id: uuidv7(ts), device, ts });
+    c.est = ev.payload.est;
+    watch(store.appendEvent(ev));
     ui.offers[c.offer.kind] = null;
     syncSoon({ pull: false });
   }
@@ -970,8 +1007,9 @@ function viewCheck() {
   const c = ui.check;
   const title = CHECK_TITLE[c.offer.kind];
   if (c.done) {
-    f.appendChild(el('h1', null, `${title} done`));
-    f.appendChild(el('div', 'big-stat', `${c.answers.filter(Boolean).length} of ${c.answers.length} known`));
+    const tiles = [['check', `${c.answers.filter(Boolean).length}/${c.answers.length}`, 'Known', 'b']];
+    if (c.est) tiles.push(['book', c.est, 'Words by ear, about', 'c']);
+    f.appendChild(party(`${title} done`, c.answers.length > 0, tiles, false));
     const sticky = failBanner();
     if (sticky) f.appendChild(sticky);
     f.appendChild(btn('Home', 'primary big', goHome));
@@ -1177,6 +1215,7 @@ async function openStats() {
     const coach = head || health ? { ...head, ...health } : null;
     ui.dash = computeDashboard({ now: now(), settings, items, cards, reviews, events, coach });
     ui.grid = toneGrid(events, now());
+    ui.goal = goal({ now: now(), items, cards, events });
     ui.weekly = weekly;
   } catch (e) {
     fail(e);
@@ -1216,6 +1255,22 @@ function textLine(label, text) {
 }
 
 const shortDay = (d) => d.slice(5);
+
+function goalPanel(g) {
+  const bar = progressBar(g.words, g.target);
+  bar.setAttribute('aria-label', 'Words in practice');
+  return panel(`B1 by ${shortDay(g.date)}`, bar,
+    textLine('Words in practice', `${g.words} of ${g.target}`),
+    textLine('Days left', String(g.daysLeft)),
+    ...(g.pace === null ? [] : [textLine('New words a day', g.pace.toFixed(1)), textLine(`By ${shortDay(g.date)} at this pace`, String(g.projected))]),
+    textLine('Level check', g.level ? `about ${g.level.est} words by ear (${shortDay(g.level.day)})` : 'not done yet'));
+}
+
+function tunePanel(p, gone) {
+  return panel(`Tune-up (week of ${shortDay(p.week)})`, ...(p.changes.length
+    ? p.changes.map((c) => el('p', 'pasted', tuneText(c) + (gone.has(c.id) ? ' (undone)' : ''))) : [el('p', 'muted', 'No change needed.')]),
+  ...p.advice.map((t) => el('p', 'pasted', t)));
+}
 
 function dashboardPanels(d) {
   const out = [];
@@ -1267,6 +1322,8 @@ function dashboardPanels(d) {
 function viewStats() {
   const f = document.createDocumentFragment();
   f.appendChild(el('h1', null, 'Stats'));
+  if (ui.goal) f.appendChild(goalPanel(ui.goal));
+  if (ui.tune) f.appendChild(tunePanel(ui.tune.ev.payload, ui.tune.undone));
   if (ui.grid) f.appendChild(panel('Tone pairs (28 d)', toneGridBox(ui.grid)));
   if (ui.dash) for (const p of dashboardPanels(ui.dash)) f.appendChild(p);
   const list = ui.stats || [];
@@ -1367,6 +1424,7 @@ function viewHome() {
     box.appendChild(txt);
     f.appendChild(box);
   }
+  if (ui.tune) tuneNote(f, ui.tune);
   if (h && h.backlog) f.appendChild(el('div', 'note', 'Backlog mode: only due cards today, no new items.'));
   const weak = ui.s6 && ui.s6.weakNote;
   if (weak) {
@@ -1382,7 +1440,7 @@ function viewHome() {
   if (ui.msg) f.appendChild(el('div', 'note', ui.msg));
   const row = el('div', 'stack');
   if (ui.s6 && !ui.s6.placed && !ui.s6.realReview) row.appendChild(btn('Placement \u00b7 10 min', 'big', openPlacement));
-  for (const [kind, label] of [['probe', 'Listening probe'], ['transfer', 'Transfer check']]) {
+  for (const [kind, label] of [['level', 'Level check'], ['probe', 'Listening probe'], ['transfer', 'Transfer check']]) {
     const offer = ui.offers[kind];
     if (!offer) continue;
     const line = el('div', 'row');
@@ -1399,6 +1457,47 @@ function viewHome() {
     f.appendChild(box);
   }
   return f;
+}
+
+// ---- weekly tune-up (S18) ----
+const TUNE_NAME = { new_per_day: 'New words a day', recall_per_day: 'Say-it words a day', tone_min: 'Tone minutes', budget_min: 'Card minutes' };
+const tuneText = (c) => `${c.sets.map((s) => `${TUNE_NAME[s.key]} ${s.from} \u2192 ${s.to}`).join(', ')}: ${c.why}`;
+
+function tuneNote(f, t) {
+  const { changes, advice } = t.ev.payload;
+  if (t.seen || t.ev.ts < now() - 7 * 86400000 || !(changes.length || advice.length)) return;
+  const box = el('div', 'word');
+  box.appendChild(el('h2', null, 'Weekly tune-up'));
+  for (const c of changes) {
+    const line = el('div', 'row tuneline');
+    line.appendChild(el('span', 'txt', tuneText(c)));
+    if (t.undone.has(c.id)) line.appendChild(el('span', 'muted small', 'Undone'));
+    else if (c.sets.every((s) => settings[s.key] === s.to)) line.appendChild(btn('Undo', null, () => undoTune(t.ev, c)));
+    box.appendChild(line);
+  }
+  for (const text of advice) box.appendChild(el('p', null, text));
+  box.appendChild(btn('OK', 'big', () => {
+    t.seen = true;
+    watch(store.setMeta('tune_seen', t.ev.id));
+    render();
+  }));
+  f.appendChild(box);
+}
+
+async function undoTune(ev, c) {
+  if (ui.saving || ui.loading) return;
+  ui.saving = true;
+  ui.loading = true; // Start must not run on a session that is being replaced
+  render();
+  try {
+    await saveSettings(Object.fromEntries(c.sets.map((s) => [s.key, s.from])), { by: 'undo', ref: ev.id, change: c.id });
+    syncSoon({ pull: false });
+  } catch (e) {
+    fail(e);
+  }
+  ui.saving = false;
+  ui.loading = false;
+  render();
 }
 
 // clipboard: plain text only, inside the user's tap
@@ -1841,7 +1940,7 @@ const ACT = { Replay: 'replay', Word: 'word', Sentence: 'play', Slow: 'slow', 'O
 const act = (label, fn) => withIcon(btn(label, 'act', fn), ACT[label]);
 
 // end of a session or tone block: stats = [[icon, number, label, colour class]]
-function party(title, celebrate, stats) {
+function party(title, celebrate, stats, counts = celebrate) { // counts: today is a study day now
   const box = el('div', 'party');
   if (celebrate) box.appendChild(confetti());
   box.appendChild(panda(celebrate ? 'celebrate' : 'thinking', 'hop'));
@@ -1849,7 +1948,7 @@ function party(title, celebrate, stats) {
   const row = el('div', 'results');
   for (const s of stats) row.appendChild(statTile(...s));
   box.appendChild(row);
-  const run = ui.s6 && streak(celebrate ? [...ui.s6.stamps, now()] : ui.s6.stamps, now());
+  const run = ui.s6 && streak(counts ? [...ui.s6.stamps, now()] : ui.s6.stamps, now());
   if (run && run.n) {
     const days = el('div', 'days');
     const line = el('p');
@@ -2244,7 +2343,7 @@ function viewSettings() {
   const newPer = num(settings.new_per_day, 0, 50);
   const recall = num(settings.recall_per_day, 0, 25);
   const budget = num(settings.budget_min, 5, 240);
-  const toneMin = num(settings.tone_min, 3, 12);
+  const toneMin = num(settings.tone_min, 3, 18);
   const zero = el('select');
   const opts = [['', 'none']].concat(DAYS.map((d, i) => [String(i), d]));
   for (const [v, t] of opts) {
@@ -2304,7 +2403,7 @@ function viewSettings() {
       zero_new_weekday: zero.value === '' ? null : Number(zero.value),
       tone_colors: tone.checked,
       tone_min: toneMinFor(weakRank(drawn.weak_rank), rank, drawn.tone_min,
-        clampInt(toneMin.value, 3, 12, drawn.tone_min)),
+        clampInt(toneMin.value, 3, 18, drawn.tone_min)),
       fuzz: fuzz.checked,
       cloze_input: clozeSel.value,
       weak_rank: rank.slice(),
@@ -2332,12 +2431,14 @@ function viewSettings() {
   return f;
 }
 
-async function saveSettings(next) {
+async function saveSettings(next, mark = {}) {
   const ts = now();
+  const events = [];
   for (const key of Object.keys(next)) {
     if (JSON.stringify(next[key]) === JSON.stringify(settings[key])) continue;
-    await store.appendEvent({ id: uuidv7(ts, Math.random), device, ts, type: 'settings', payload: { key, value: next[key] } });
+    events.push({ id: uuidv7(ts, Math.random), device, ts, type: 'settings', payload: { key, value: next[key], ...mark } });
   }
+  if (events.length) await store.commitBatch({ events }); // all or none
   const fuzzChanged = 'fuzz' in next && next.fuzz !== settings.fuzz;
   settings = Object.assign({}, settings, next);
   // only chosen values are stored: a default stays free to change, and a restore can still fill it

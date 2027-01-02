@@ -279,3 +279,5 @@ table.grid td span { display: block; font-size: 11px; }
 .prompt.short.long .gloss { font-size: 19px; }
 .v-card .pinyin { justify-content: center; }
 .rowcard .act { min-height: 54px; min-width: 60px; }
+.tuneline { align-items: center; } .tuneline .txt { flex: 1 1 0; } .tuneline button { flex: 0 0 auto; }
+.tuneline { padding: 8px 0; text-align: left; } .tuneline ~ button { align-self: stretch; width: 100%; }
