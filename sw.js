@@ -5,7 +5,7 @@
 // The new worker fetches the whole shell fresh, then waits until the app asks it to take over.
 'use strict';
 
-const SHELL_VERSION = 'd64d93d53285';
+const SHELL_VERSION = 'de61a1c7c268';
 const PREFIX = 'srs-shell-';
 const CACHE = PREFIX + SHELL_VERSION;
 
@@ -44,6 +44,7 @@ const SHELL = [
   'js/hooks.js',
   'js/icons.js',
   'js/streak.js',
+  'js/duo_pace.js',
   'js/tuner.js',
   'js/rungs.js',
   'js/sched.js',

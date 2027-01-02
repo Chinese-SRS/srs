@@ -23,6 +23,7 @@ import { DevAudio, PackAudio, Player } from './audio.js';
 import { dayKey } from './day.js';
 import { icon, withIcon, flame, waves, confetti, panda } from './icons.js';
 import { streak } from './streak.js';
+import { duoPace } from './duo_pace.js';
 import { uuidv7, clampInt, parseClock } from './util.js';
 import { pinyinView, sentenceView } from './pinyin_view.js';
 import { unlock, BadPassphrase } from './crypt.js';
@@ -1372,6 +1373,27 @@ function tabBar() {
   return nav;
 }
 
+function paceCard(p) {
+  const units = (n) => `${n} unit${n === 1 ? '' : 's'}`;
+  const date = (d) => new Date(d).toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' });
+  const box = el('div', 'rowcard');
+  box.appendChild(medal('book', ' s'));
+  const txt = el('div', 'txt');
+  txt.appendChild(el('div', null, p.finished ? 'Duolingo: B1 score reached'
+    : p.doneToday ? 'Duolingo: done for today' : `Duolingo: ${units(p.today)} today`));
+  const bar = progressBar(p.score, p.goal);
+  bar.setAttribute('aria-label', 'Duolingo score');
+  txt.appendChild(bar);
+  txt.appendChild(el('div', 'muted small', `Score ${p.score} of ${p.goal}`
+    + (p.finished ? '' : ` \u00b7 ${units(p.left)} ${p.late ? 'left' : `by ${date(p.by)}`}`)));
+  if (!p.finished) {
+    txt.appendChild(el('div', 'muted small', `${p.behind > 0 ? `${units(p.behind)} behind` : p.behind < 0 ? `${units(-p.behind)} ahead` : 'On pace'}`
+      + ` \u00b7 checked ${date(p.day)}`));
+  }
+  box.appendChild(txt);
+  return box;
+}
+
 function viewHome() {
   const f = document.createDocumentFragment();
   const hero = el('div', 'hero');
@@ -1410,6 +1432,8 @@ function viewHome() {
   tone.appendChild(icon('next'));
   if (!ui.s6 || !ui.s6.toneReady) tone.disabled = true;
   f.appendChild(tone);
+  const pace = ui.s6 && duoPace(ui.s6.duo, now());
+  if (pace) f.appendChild(paceCard(pace));
   const duo = ui.s6 && ui.s6.duoCounts;
   if (duo) {
     const box = el('div', 'rowcard');
