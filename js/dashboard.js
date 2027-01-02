@@ -109,7 +109,7 @@ export function computeDashboard({ now, settings = {}, items = [], cards = [], r
 
   return {
     today,
-    budget_min: settings.budget_min ?? 60,
+    budget_min: settings.budget_min ?? 90,
     retention,
     minutes,
     backlog_days: minutes.filter((m) => m.carried > 0).length,

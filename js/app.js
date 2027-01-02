@@ -50,7 +50,7 @@ import { weekKey, tuneWeek, tuneEvents, undone, goal } from './tuner.js';
 
 const APP_VER = 'S7-dev';
 const DB_NAME = 'mandarin_srs';
-const DEFAULTS = { new_per_day: 15, recall_per_day: 10, /* S13 */ budget_min: 60, /* James 12-24: 15 new words a day; sim says ~55-60 min */ zero_new_weekday: null, probable_per_day: 15, tone_colors: true, fuzz: true, tone_min: TONE_MINUTES[0], cloze_input: 'pick', weak_rank: WEAK_KEYS };
+const DEFAULTS = { new_per_day: 20, recall_per_day: 10, /* S13 */ budget_min: 90, /* James 01-01: 90 min, as many words as fit */ zero_new_weekday: null, probable_per_day: 15, tone_colors: true, fuzz: true, tone_min: TONE_MINUTES[0], cloze_input: 'pick', weak_rank: WEAK_KEYS };
 const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const root = document.getElementById('app');
 
