@@ -732,15 +732,14 @@ function viewTone() {
   if (t.trial.level) f.appendChild(el('div', 'muted', `Level ${t.trial.level}`));
   const sandhi = t.trial.kind === 'sandhi';
   f.appendChild(sandhi ? el('h2', null, 'Which tones do you HEAR?') : ask('Which one did you hear?'));
-  f.appendChild(el('div', 'listen', '\u266a'));
-  f.appendChild(btn('Replay', null, () => { playClip(t.trial.clip); redraw(root); }));
+  f.appendChild(playButton(() => { playClip(t.trial.clip); redraw(root); }));
   f.appendChild(trialOptions(t.trial, t.picked, onToneAnswer));
   if (t.res && (sandhi || !t.res.correct)) f.appendChild(btn('Next', 'primary big', toneAdvance));
   const shapes = t.res && !t.res.correct && missedShapes(t);
   if (shapes) f.appendChild(shapes);
   if (sandhi && t.res) f.appendChild(sandhiReveal(t.trial.word));
   f.appendChild(accuracyTable(t.block.accuracy()));
-  f.appendChild(btn('Stop', null, finishTone));
+  f.appendChild(btn('Stop', 'ghost', finishTone));
   return f;
 }
 
@@ -876,16 +875,14 @@ function viewPlacement() {
   } else if (p.stage === 'A') {
     f.appendChild(el('div', 'muted', `Part A \u00b7 word ${p.trial.n}`));
     f.appendChild(ask('What does this word mean?'));
-    f.appendChild(el('div', 'listen', '\u266a'));
-    f.appendChild(btn('Replay', null, () => playClip(p.trial.clip)));
+    f.appendChild(playButton(() => playClip(p.trial.clip)));
     f.appendChild(meaningOptions(p.trial.options, onPartA));
   } else if (p.stage === 'Bintro') {
     stage('Part B: tones', '40 short sounds. Pick what you heard.', btn('Start tones', 'primary big', startPartB));
   } else if (p.stage === 'B') {
     f.appendChild(el('div', 'muted', `Part B \u00b7 ${p.trial.n}`));
     f.appendChild(ask('Which one did you hear?'));
-    f.appendChild(el('div', 'listen', '\u266a'));
-    f.appendChild(btn('Replay', null, () => playClip(p.trial.clip)));
+    f.appendChild(playButton(() => playClip(p.trial.clip)));
     f.appendChild(trialOptions(p.trial, null, onPartB));
   } else if (p.stage === 'Cintro') {
     stage('Part C: reading (optional)', '20 words in characters. Pick the meaning.',
@@ -971,8 +968,7 @@ function viewCheck() {
   const x = c.offer.list[c.answers.length];
   f.appendChild(el('div', 'muted', `${title} \u00b7 ${c.answers.length + 1} of ${c.offer.list.length}`));
   f.appendChild(ask(x.sentence ? 'What does this sentence mean?' : 'What does this word mean?'));
-  f.appendChild(el('div', 'listen', '\u266a'));
-  f.appendChild(btn('Replay', null, () => playClip(x.clip)));
+  f.appendChild(playButton(() => playClip(x.clip)));
   if (!c.revealed) {
     f.appendChild(btn('Show answer', 'primary big', () => { c.revealed = true; render(); }));
   } else {
@@ -983,7 +979,7 @@ function viewCheck() {
     row.appendChild(btn('Didn\u2019t know', 'big', () => onCheckRate(false)));
     f.appendChild(row);
   }
-  f.appendChild(btn('Stop', 'small', finishCheck));
+  f.appendChild(btn('Stop', 'ghost', finishCheck));
   return f;
 }
 
@@ -1211,8 +1207,8 @@ function dashboardPanels(d) {
   const out = [];
   const plan = planLines(ui.weekly);
   out.push(panel('Weekly plan', ...(plan.length ? plan : ['no plan yet']).map((t) => el('p', 'pasted', t))));
-  out.push(panel('True retention (7 d / 28 d)', ...Object.entries(d.retention)
-    .map(([type, w]) => textLine(type === 'W' ? 'Recall' : type, `${pct(w.d7)} / ${pct(w.d28)}`))));
+  out.push(panel('Remembered (7 d / 28 d)', ...Object.entries(d.retention)
+    .map(([type, w]) => textLine(CARD_NAME[type] || type, `${pct(w.d7)} / ${pct(w.d28)}`))));
   const top = Math.max(d.budget_min, ...d.minutes.map((m) => m.minutes));
   out.push(panel(`Minutes a day (budget ${d.budget_min})`,
     ...d.minutes.map((m) => barLine(shortDay(m.day), m.minutes, top,
@@ -1291,23 +1287,41 @@ function viewHome() {
   const f = document.createDocumentFragment();
   f.appendChild(el('h1', null, 'Mandarin SRS'));
   f.appendChild(header());
+  const hero = el('div', 'hero');
+  hero.appendChild(el('h2', null, 'Today'));
+  f.appendChild(hero);
   const h = ui.home;
   if (h) {
     const { probable: checks, recall } = session.plan().lanes; // probable checks on offer today
-    f.appendChild(el('div', 'status', `Due ${h.due} (~${Math.round(h.dueMinutes)} min) \u00b7 New ${h.newToday}${recall ? ` \u00b7 Recall ${recall}` : ''}${checks ? ` \u00b7 Check ${checks}` : ''} \u00b7 Unsynced ${h.unsynced}`));
+    const tiles = el('div', 'tiles');
+    for (const [n, label] of [[h.due, `Due \u00b7 ${Math.round(h.dueMinutes)} min`], [h.newToday, 'New'], [recall, 'Recall'], [checks, 'Check']]) {
+      if (!n && (label === 'Recall' || label === 'Check')) continue;
+      const tile = el('div', 'tile');
+      tile.appendChild(el('b', null, String(n)));
+      tile.appendChild(el('span', null, label));
+      tiles.appendChild(tile);
+    }
+    hero.appendChild(tiles);
     if (h.backlog) f.appendChild(el('div', 'note', 'Backlog mode: only due cards today, no new items.'));
   }
   const duo = ui.s6 && ui.s6.duoCounts;
   if (duo) {
-    f.appendChild(el('div', 'status', `Duolingo: ${duo.words} words, ${duo.practice} in practice, ${duo.solid} solid`));
-    f.appendChild(el('div', 'muted', `New from Duolingo today: ${duo.fresh}`));
+    const box = panel('Duolingo words');
+    const bar = el('progress', 'solid');
+    bar.max = Math.max(1, duo.words);
+    bar.value = duo.solid;
+    bar.setAttribute('aria-label', 'Solid words');
+    box.appendChild(bar);
+    box.appendChild(el('div', null, `${duo.words} words \u00b7 ${duo.practice} in practice \u00b7 ${duo.solid} solid`));
+    if (duo.fresh) box.appendChild(el('div', 'muted small', `${duo.fresh} new today`));
+    f.appendChild(box);
   }
   const weak = ui.s6 && ui.s6.weakNote;
   if (weak) {
     f.appendChild(el('div', 'note', `You ranked ${weak.first} weakest, but the last 14 days point to ${weak.worst}: `
       + `${Math.round(weak.rate * 100)}% missed against ${Math.round(weak.firstRate * 100)}%. Change it in Settings.`));
   }
-  if (ui.sync) f.appendChild(syncBlock(ui.sync));
+  if (ui.sync) f.appendChild(syncBlock(ui.sync, h ? h.unsynced : 0));
   for (const text of coachBanners(ui.sync && ui.sync.coach)) f.appendChild(el('div', 'note', text));
   const sticky = failBanner();
   if (sticky) f.appendChild(sticky);
@@ -1317,11 +1331,11 @@ function viewHome() {
   const row = el('div', 'stack');
   const start = btn('Start', 'primary big', onStart);
   if (!h) start.disabled = true;
-  row.appendChild(start);
+  hero.appendChild(start);
   if (ui.s6 && !ui.s6.placed && !ui.s6.realReview) row.appendChild(btn('Placement \u00b7 10 min', 'big', openPlacement));
-  const tone = btn(toneLabel(), 'big', startTone);
+  const tone = btn(toneLabel(), 'big i-tone', startTone);
   if (!ui.s6 || !ui.s6.toneReady) tone.disabled = true;
-  row.appendChild(tone);
+  hero.appendChild(tone);
   for (const [kind, label] of [['probe', 'Listening probe'], ['transfer', 'Transfer check']]) {
     const offer = ui.offers[kind];
     if (!offer) continue;
@@ -1330,9 +1344,11 @@ function viewHome() {
     line.appendChild(btn('Skip', 'big skip', () => skipCheck(kind)));
     row.appendChild(line);
   }
-  row.appendChild(btn('Paste', 'big', openPaste));
-  row.appendChild(btn('Stats', 'big', openStats));
-  row.appendChild(btn('Settings', 'big', openSettings));
+  const nav = el('div', 'row nav');
+  nav.appendChild(btn('Paste', 'i-paste', openPaste));
+  nav.appendChild(btn('Stats', 'i-stats', openStats));
+  nav.appendChild(btn('Settings', 'i-settings', openSettings));
+  row.appendChild(nav);
   f.appendChild(row);
   const gemini = ui.s6 && ui.s6.gemini;
   if (gemini) {
@@ -1362,9 +1378,9 @@ function agoText(ts) {
 // messages that already start with "Sync" are shown as they are
 const problemText = (e) => (e.startsWith('Sync ') ? e : 'Sync problem: ' + e);
 
-function syncBlock(s) {
+function syncBlock(s, waiting) {
   const box = el('div');
-  if (s.configured) box.appendChild(el('div', 'muted', s.lastSync ? 'Synced ' + agoText(s.lastSync) : 'Not synced yet'));
+  if (s.configured) box.appendChild(el('div', 'muted small', (s.lastSync ? 'Synced ' + agoText(s.lastSync) : 'Not synced yet') + (waiting ? ` \u00b7 ${waiting} to upload` : '')));
   if (s.paused === 'auth') box.appendChild(el('div', 'note', 'Sync paused: token expired or revoked. Reviews are safe. Paste a new token in Settings.'));
   if (s.error) box.appendChild(el('div', 'note', problemText(s.error)));
   if (s.unsyncedOld) {
@@ -1651,7 +1667,7 @@ function hookBox(cur) {
   const box = el('div', h.open ? 'note hook' : 'hook');
   if (!h.open) {
     if (saved) box.appendChild(el('div', 'hook-text', 'Hook: ' + saved));
-    box.appendChild(btn(saved ? 'Edit hook' : 'Add a hook', 'small', () => {
+    box.appendChild(btn(saved ? 'Edit hook' : 'Add a hook', 'ghost small', () => {
       h.open = true;
       h.text = saved;
       render();
@@ -1705,17 +1721,40 @@ const youSaid = (s) => (s && s.wrong_text ? el('div', 'muted', 'You said: ' + s.
 // Replay = what played on arrival; Slow and Other voice follow the sentence when there is one.
 function aidRow(cur) {
   const c = cur.sclips;
-  const row = el('div', 'row');
+  const row = el('div', 'row aids');
   const aid = (label, kind, id) => {
     const b = btn(label, null, () => onAid(kind, id));
     if (!id) b.disabled = true;
     row.appendChild(b);
   };
-  aid('Replay', 'replay', c.arrival);
   if (cur.sentence && !isCorrection(cur.item)) aid('Word', 'word', c.word);
   aid('Slow', 'slow', c.slow);
   aid('Other voice', 'other', c.other);
   return row;
+}
+
+// the round button in the middle of every listening screen
+function playButton(onTap, clip = true) {
+  const b = btn('Replay', 'play', onTap);
+  if (!clip) b.disabled = true;
+  return b;
+}
+
+// top of a card: leave, and how far today's cards are
+function cardBar() {
+  const bar = el('div', 'topbar');
+  const x = btn('\u2715', 'ghost close', goHome);
+  x.setAttribute('aria-label', 'Home');
+  bar.appendChild(x);
+  const { lanes } = session.plan();
+  const left = (lanes.due || 0) + (lanes.new_floor || 0) + (lanes.new_more || 0) + (lanes.recall || 0) + (lanes.probable || 0);
+  const done = session.summary().reviews;
+  const p = el('progress');
+  p.max = Math.max(1, done + left);
+  p.value = done;
+  p.setAttribute('aria-label', 'Progress');
+  bar.appendChild(p);
+  return bar;
 }
 
 // every card opens with the question he is answering
@@ -1732,9 +1771,9 @@ function gradeRow(cur) {
   const f = document.createDocumentFragment();
   if (judged(cur)) f.appendChild(ask(judged(cur)));
   const prev = cur.previews; // the labels computed at commit time, the very same numbers grade() applies (A1)
-  const grades = el('div', 'row');
+  const grades = el('div', 'row grades');
   [[1, 'Missed'], [2, 'Barely'], [3, 'Knew it'], [4, 'Easy']].forEach(([r, name]) => {
-    const b = el('button', 'grade big' + (ui.pre === r ? ' pre' : ''));
+    const b = el('button', `grade big g${r}` + (ui.pre === r ? ' pre' : ''));
     b.type = 'button';
     b.appendChild(el('span', null, name));
     b.appendChild(el('span', 'lbl', prev && prev[r] ? prev[r].label : ''));
@@ -1855,10 +1894,9 @@ function viewL3(cur) {
   f.appendChild(ask(c.typed ? 'Which word is missing? Type it' : 'Which word is missing?'));
   if (!ui.revealed) {
     if (!c.masked) f.appendChild(el('p', 'hanzi cloze', c.hidden));
-    f.appendChild(el('div', 'listen', '\u266a'));
+    f.appendChild(playButton(() => onAid('replay', cur.sclips.arrival), cur.sclips.arrival));
     if (cur.aids.english) f.appendChild(el('div', 'gloss', (cur.sentence && cur.sentence.en) || ''));
-    const row = el('div', 'row');
-    row.appendChild(aidButton('Replay', 'replay', cur.sclips.arrival));
+    const row = el('div', 'row aids');
     row.appendChild(aidButton('Slow', 'slow', cur.sclips.slow));
     row.appendChild(aidButton('Other voice', 'other', cur.sclips.other));
     f.appendChild(row);
@@ -1885,7 +1923,7 @@ function viewL3(cur) {
   const rp = el('div', 'row');
   if (cur.sentence) {
     rp.appendChild(btn('Replay', null, () => playClip(cur.sentence.clip)));
-    rp.appendChild(btn('Flag', null, onFlag));
+    rp.appendChild(btn('Flag', 'ghost', onFlag));
   } else rp.appendChild(el('span', 'muted', 'Sentence flagged.'));
   f.appendChild(rp);
   f.appendChild(gradeRow(cur));
@@ -1921,7 +1959,9 @@ function viewR(cur) {
   const item = cur.item;
   f.appendChild(ask('What does it mean, and how do you say it?'));
   if (!ui.revealed) {
-    f.appendChild(el('p', 'hanzi listen', item.hanzi));
+    const box = el('div', 'word prompt');
+    box.appendChild(el('p', 'hanzi', item.hanzi));
+    f.appendChild(box);
     f.appendChild(btn('Show', 'primary big', () => revealWith(() => session.commit('show'), (c) => [c.sclips.word])));
     return f;
   }
@@ -1939,8 +1979,10 @@ function viewW(cur) {
   const f = document.createDocumentFragment();
   const { text, syllables, also } = cur.recall;
   f.appendChild(ask('Say it out loud in Chinese'));
-  f.appendChild(el('p', 'gloss', text));
-  f.appendChild(el('div', 'muted', `${syllables} syllable${syllables === 1 ? '' : 's'}`));
+  const said = el('div', 'word prompt');
+  said.appendChild(el('p', 'gloss', text));
+  said.appendChild(el('div', 'muted', `${syllables} syllable${syllables === 1 ? '' : 's'}`));
+  f.appendChild(said);
   if (!ui.revealed) {
     f.appendChild(btn('Show', 'primary big', () => revealWith(() => session.commit('show'), (c) => [c.sclips.word])));
     return f;
@@ -1997,7 +2039,7 @@ function viewCard() {
   if (cur.lane === 'probable') f.appendChild(el('div', 'note', 'You may know this one already. Pick Easy if it was instant.'));
   if (!ui.revealed) {
     f.appendChild(ask(cur.sentence ? 'What does this sentence mean?' : 'What does this word mean?'));
-    f.appendChild(el('div', 'listen', '\u266a'));
+    f.appendChild(playButton(() => onAid('replay', cur.sclips.arrival), cur.sclips.arrival));
     f.appendChild(aidRow(cur));
     const row = el('div', 'row');
     row.appendChild(btn('I know', 'primary big', () => onCommit('got')));
@@ -2016,7 +2058,7 @@ function viewCard() {
   f.appendChild(rebuildNotes(item));
   if (cur.ffBanner) f.appendChild(ffBanner(cur));
   if (!fix) {
-    const ja = btn(cur.jaMarked ? 'Noted: character not recognized' : 'Didn\u2019t recognize a character', null, onJaUnknown);
+    const ja = btn(cur.jaMarked ? 'Noted: character not recognized' : 'Didn\u2019t recognize a character', 'ghost', onJaUnknown);
     ja.disabled = cur.jaMarked;
     f.appendChild(ja);
   }
@@ -2025,7 +2067,7 @@ function viewCard() {
   rp.appendChild(btn('Replay', null, () => playClip(cur.sclips.arrival)));
   if (cur.sentence) {
     if (!fix) rp.appendChild(btn('Word', null, () => playClip(cur.sclips.word)));
-    rp.appendChild(btn('Flag', null, onFlag));
+    rp.appendChild(btn('Flag', 'ghost', onFlag));
   } else if (cur.sentenceId) {
     rp.appendChild(el('span', 'muted', 'Sentence flagged.'));
   }
@@ -2062,6 +2104,7 @@ function field(label, input) {
   return d;
 }
 
+const CARD_NAME = { L1: 'Listen', L2: 'Pick the sound', L3: 'Missing word', L4: 'Use it', R: 'Read', W: 'Say it', tone: 'Tones' };
 const WEAK_LABEL = { tones: 'Tones', words: 'Words', listening: 'Listening', reading: 'Reading' };
 
 function viewSettings() {
@@ -2212,8 +2255,9 @@ function render() {
     ui.place && ui.place.stage, ui.place && ui.place.trial && ui.place.trial.n, ui.place && ui.place.ci,
     ui.paste && ui.paste.stage, ui.pastes && ui.pastes.open && ui.pastes.open.id, ui.pastes && ui.pastes.confirm,
     ui.check && ui.check.answers.length, ui.check && ui.check.revealed, ui.check && ui.check.done].join('|');
-  if (key !== lastScreenKey) { lockUntil = performance.now() + LOCK_MS; lastScreenKey = key; }
-  const f = document.createDocumentFragment();
+  const fresh = key !== lastScreenKey;
+  if (fresh) { lockUntil = performance.now() + LOCK_MS; lastScreenKey = key; }
+  const f = el('div', fresh ? 'screen enter' : 'screen');
   if (ui.fatal) {
     f.appendChild(el('div', 'banner', ui.fatal));
     f.appendChild(btn('Reload', 'primary big', () => location.reload()));
@@ -2224,7 +2268,11 @@ function render() {
     if (!session && ui.view !== 'settings') {
       // boot failed before a session existed
     } else if (ui.view === 'settings') f.appendChild(viewSettings());
-    else if (ui.view === 'card') f.appendChild(viewCard());
+    else if (ui.view === 'card') {
+      const card = viewCard(); // may turn into the Done screen
+      if (ui.view === 'card') f.appendChild(cardBar());
+      f.appendChild(card);
+    }
     else if (ui.view === 'done') f.appendChild(viewDone());
     else if (ui.view === 'tone') f.appendChild(viewTone());
     else if (ui.view === 'stats') f.appendChild(viewStats());
