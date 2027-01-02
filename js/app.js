@@ -731,7 +731,7 @@ function viewTone() {
   f.appendChild(el('div', 'muted', `${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')} left \u00b7 ${t.block.summary().correct}/${t.block.summary().n} right`));
   if (t.trial.level) f.appendChild(el('div', 'muted', `Level ${t.trial.level}`));
   const sandhi = t.trial.kind === 'sandhi';
-  if (sandhi) f.appendChild(el('h2', null, 'Which tones do you HEAR?'));
+  f.appendChild(sandhi ? el('h2', null, 'Which tones do you HEAR?') : ask('Which one did you hear?'));
   f.appendChild(el('div', 'listen', '\u266a'));
   f.appendChild(btn('Replay', null, () => { playClip(t.trial.clip); redraw(root); }));
   f.appendChild(trialOptions(t.trial, t.picked, onToneAnswer));
@@ -875,6 +875,7 @@ function viewPlacement() {
       btn('Start', 'primary big', startPartA), btn('Back', 'big', goHome));
   } else if (p.stage === 'A') {
     f.appendChild(el('div', 'muted', `Part A \u00b7 word ${p.trial.n}`));
+    f.appendChild(ask('What does this word mean?'));
     f.appendChild(el('div', 'listen', '\u266a'));
     f.appendChild(btn('Replay', null, () => playClip(p.trial.clip)));
     f.appendChild(meaningOptions(p.trial.options, onPartA));
@@ -882,6 +883,7 @@ function viewPlacement() {
     stage('Part B: tones', '40 short sounds. Pick what you heard.', btn('Start tones', 'primary big', startPartB));
   } else if (p.stage === 'B') {
     f.appendChild(el('div', 'muted', `Part B \u00b7 ${p.trial.n}`));
+    f.appendChild(ask('Which one did you hear?'));
     f.appendChild(el('div', 'listen', '\u266a'));
     f.appendChild(btn('Replay', null, () => playClip(p.trial.clip)));
     f.appendChild(trialOptions(p.trial, null, onPartB));
@@ -891,6 +893,7 @@ function viewPlacement() {
   } else if (p.stage === 'C') {
     const t = p.c[p.ci];
     f.appendChild(el('div', 'muted', `Part C \u00b7 ${p.ci + 1} of ${p.c.length}`));
+    f.appendChild(ask('What does this mean?'));
     f.appendChild(el('p', 'hanzi listen', t.hanzi));
     f.appendChild(meaningOptions(t.options, onPartC));
   } else if (p.stage === 'saving') {
@@ -967,6 +970,7 @@ function viewCheck() {
   }
   const x = c.offer.list[c.answers.length];
   f.appendChild(el('div', 'muted', `${title} \u00b7 ${c.answers.length + 1} of ${c.offer.list.length}`));
+  f.appendChild(ask(x.sentence ? 'What does this sentence mean?' : 'What does this word mean?'));
   f.appendChild(el('div', 'listen', '\u266a'));
   f.appendChild(btn('Replay', null, () => playClip(x.clip)));
   if (!c.revealed) {
@@ -1714,10 +1718,22 @@ function aidRow(cur) {
   return row;
 }
 
+// every card opens with the question he is answering
+const ask = (text) => el('h2', 'ask', text);
+
+// what the four buttons judge; L2 and L3 were marked already
+const judged = (cur) => {
+  if (cur.mode === 'L2' || cur.mode === 'L3') return null;
+  if (cur.mode === 'W' || cur.mode === 'L4') return 'Did you say it right?';
+  return isCorrection(cur.item) ? 'Did you understand it?' : `Did you know ${cur.item.hanzi}?`;
+};
+
 function gradeRow(cur) {
+  const f = document.createDocumentFragment();
+  if (judged(cur)) f.appendChild(ask(judged(cur)));
   const prev = cur.previews; // the labels computed at commit time, the very same numbers grade() applies (A1)
   const grades = el('div', 'row');
-  [[1, 'Again'], [2, 'Hard'], [3, 'Good'], [4, 'Easy']].forEach(([r, name]) => {
+  [[1, 'Missed'], [2, 'Barely'], [3, 'Knew it'], [4, 'Easy']].forEach(([r, name]) => {
     const b = el('button', 'grade big' + (ui.pre === r ? ' pre' : ''));
     b.type = 'button';
     b.appendChild(el('span', null, name));
@@ -1725,7 +1741,8 @@ function gradeRow(cur) {
     b.addEventListener('click', tap(() => onGrade(r)));
     grades.appendChild(b);
   });
-  return grades;
+  f.appendChild(grades);
+  return f;
 }
 
 // a rebuilt leech on reveal (item.hint_en + item.rebuild, from the laptop): hint, contrast sentence, pair, Japanese note
@@ -1782,7 +1799,7 @@ function resultLine(cur) {
 function viewL2(cur) {
   const f = document.createDocumentFragment();
   const item = cur.item;
-  f.appendChild(el('div', 'muted', 'Recall the sound: say it, then pick'));
+  f.appendChild(ask('How do you say it? Say it, then pick'));
   f.appendChild(glossLine(item));
   if (cur.sentence && cur.sentence.en) f.appendChild(el('div', 'muted', cur.sentence.en));
   const box = el('div', 'options');
@@ -1835,7 +1852,7 @@ function viewL3(cur) {
   const f = document.createDocumentFragment();
   const c = cur.cloze;
   const item = cur.item;
-  f.appendChild(el('div', 'muted', c.typed ? 'Fill the gap: type what is missing' : 'Fill the gap: pick by sound'));
+  f.appendChild(ask(c.typed ? 'Which word is missing? Type it' : 'Which word is missing?'));
   if (!ui.revealed) {
     if (!c.masked) f.appendChild(el('p', 'hanzi cloze', c.hidden));
     f.appendChild(el('div', 'listen', '\u266a'));
@@ -1879,7 +1896,7 @@ function viewL4(cur) {
   const f = document.createDocumentFragment();
   const item = cur.item;
   const p = cur.production;
-  f.appendChild(el('div', 'muted', 'Use it: say your answer aloud'));
+  f.appendChild(ask('Answer out loud, using this word'));
   f.appendChild(el('p', 'hanzi', item.hanzi));
   f.appendChild(el('p', 'gloss', p.prompt));
   const clips = p.models.map((m) => m.clip);
@@ -1902,7 +1919,7 @@ function viewL4(cur) {
 function viewR(cur) {
   const f = document.createDocumentFragment();
   const item = cur.item;
-  f.appendChild(el('div', 'muted', 'Read it: meaning and sound'));
+  f.appendChild(ask('What does it mean, and how do you say it?'));
   if (!ui.revealed) {
     f.appendChild(el('p', 'hanzi listen', item.hanzi));
     f.appendChild(btn('Show', 'primary big', () => revealWith(() => session.commit('show'), (c) => [c.sclips.word])));
@@ -1921,7 +1938,7 @@ function viewR(cur) {
 function viewW(cur) {
   const f = document.createDocumentFragment();
   const { text, syllables, also } = cur.recall;
-  f.appendChild(el('div', 'muted', 'Say it in Chinese'));
+  f.appendChild(ask('Say it out loud in Chinese'));
   f.appendChild(el('p', 'gloss', text));
   f.appendChild(el('div', 'muted', `${syllables} syllable${syllables === 1 ? '' : 's'}`));
   if (!ui.revealed) {
@@ -1959,7 +1976,7 @@ function viewCard() {
     return view;
   }
   if (cur.mode === 'L0') {
-    f.appendChild(el('div', 'muted', fix ? 'Your correction' : 'New word'));
+    f.appendChild(ask(fix ? 'Your correction: listen and repeat' : 'New word: listen and repeat'));
     if (!fix) {
       f.appendChild(wordDetails(item, { shapes: true }));
       f.appendChild(el('div', 'muted small', TRACE));
@@ -1974,16 +1991,17 @@ function viewCard() {
     row.appendChild(btn('Slow', null, () => { playClip(fix ? cur.sclips.slow : clips.v1_slow); redraw(root); }));
     f.appendChild(row);
     if (!fix && !clips.v1) f.appendChild(el('div', 'muted', 'No audio for this word.'));
-    f.appendChild(btn('Got it', 'primary big', onIntroduce));
+    f.appendChild(btn('Next', 'primary big', onIntroduce));
     return f;
   }
-  if (cur.lane === 'probable') f.appendChild(el('div', 'note', 'Easy if instant'));
+  if (cur.lane === 'probable') f.appendChild(el('div', 'note', 'You may know this one already. Pick Easy if it was instant.'));
   if (!ui.revealed) {
+    f.appendChild(ask(cur.sentence ? 'What does this sentence mean?' : 'What does this word mean?'));
     f.appendChild(el('div', 'listen', '\u266a'));
     f.appendChild(aidRow(cur));
     const row = el('div', 'row');
-    row.appendChild(btn('Got it', 'primary big', () => onCommit('got')));
-    row.appendChild(btn('Unsure', 'big', () => onCommit('unsure')));
+    row.appendChild(btn('I know', 'primary big', () => onCommit('got')));
+    row.appendChild(btn('Not sure', 'big', () => onCommit('unsure')));
     row.appendChild(btn('No idea', 'big', () => onCommit('none')));
     f.appendChild(row);
     return f;
