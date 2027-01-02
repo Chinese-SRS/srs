@@ -1741,10 +1741,11 @@ function glossLine(item) {
   return box;
 }
 
-// 'S2U4' -> 'Duolingo: section 2, unit 4'
+// 'S2U4' -> 'Duolingo: section 2, unit 4'; a word from outside Duolingo shows its HSK level
 function unitText(item) {
   const m = /^S(\d+)U(\d+)$/.exec(item.duo_unit || '');
-  return m ? `Duolingo: section ${m[1]}, unit ${m[2]}` : '';
+  if (m) return `Duolingo: section ${m[1]}, unit ${m[2]}`;
+  return item.hsk_new ? `HSK ${item.hsk_new}` : '';
 }
 
 const TRACE = 'Trace the line with your hand as you say it';

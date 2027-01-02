@@ -9,13 +9,13 @@
 //        duo?=null)   S12: with duo.only, a word outside duo.words is not offered (pasted words, corrections and
 //        grammar items still are), and the duo words outside the runway follow it in list order
 //        -> item[]   first the pasted words
-//        (gemini_named), then correction items (S8), then seed_hint 'top', then the
+//        (gemini_named), then correction items (S8), then the duo words, then the rest (gap words); inside each seed_hint 'top', then the
 //        runway order ({items:[{id, day}]}, list order), then the S4 fallback for everything outside the runway.
 //        The sorted order is cached on the `items` array: status and cards are read on every call, but the sort keys
 //        (seed_hint, source, hsk_new, freq_rank, hsk_order) must not change unless `version` or the `runway` object does.
 //   probableCandidates(items, cards, limit?=Infinity, have?, duo?=null) -> item[]  status 'probable', with audio and no card,
-//        by freq_rank (lane iii); that order is cached on `items` (freq_rank and id must not change). With duo.only, only
-//        words in duo.words and pasted words (gemini_named), filtered before the limit; the id set is cached per duo object.
+//        by freq_rank (lane iii); that order is cached on `items` (freq_rank and id must not change). With duo.only, or
+//        while a duo word is not started yet, only words in duo.words and pasted words (gemini_named), filtered before the limit; the id set is cached per duo object.
 //   DEFAULT_RATES {pLapse:0.10, pFail:0.30};  missRates(reviews, now) -> {pLapse, pFail}  over the last 30 days, each
 //        once >= 50 samples: pLapse = Again share of reviews of review-state cards; pFail = Hard/Again share of
 //        first ratings of probables
@@ -115,9 +115,10 @@ const orders = new WeakMap(); // items array -> {version, list}: every item of i
 function newOrder(items, version, runway, duo) {
   const hit = orders.get(items);
   if (hit && hit.version === version && hit.runway === runway && hit.duo === duo) return hit.list;
-  const only = duo && duo.only ? new Map((duo.words || []).map((w, k) => [w.id, k])) : null;
-  const inDuo = (i) => (only ? only.get(i.id) ?? only.size : 0);
-  const offered = (i) => !only || only.has(i.id) || i.gemini_named || isCorrection(i) || i.kind === 'grammar';
+  const words = new Map(((duo && duo.words) || []).map((w, k) => [w.id, k]));
+  const inDuo = (i) => words.get(i.id) ?? words.size;
+  const other = (i) => (words.has(i.id) ? 0 : 1); // gap words (duo.only false) never come before a Duolingo word
+  const offered = (i) => !(duo && duo.only) || words.has(i.id) || i.gemini_named || isCorrection(i) || i.kind === 'grammar';
   const pos = new Map(((runway && runway.items) || []).map((r, k) => [r.id, k]));
   const at = (i) => pos.get(i.id) ?? pos.size;
   const rank = (i) => (i.source === 'mined' || i.source === 'gemini' ? 0 : 1);
@@ -130,7 +131,7 @@ function newOrder(items, version, runway, duo) {
   const list = items
     .map((i, n) => ({ i, n }))
     .filter((x) => offered(x.i))
-    .sort((a, b) => lead(a.i) - lead(b.i) || top(a.i) - top(b.i) || at(a.i) - at(b.i) || inDuo(a.i) - inDuo(b.i)
+    .sort((a, b) => lead(a.i) - lead(b.i) || other(a.i) - other(b.i) || top(a.i) - top(b.i) || at(a.i) - at(b.i) || inDuo(a.i) - inDuo(b.i)
       || rank(a.i) - rank(b.i) || num(a.i.hsk_new) - num(b.i.hsk_new)
       || num(a.i.freq_rank) - num(b.i.freq_rank) || num(a.i.hsk_order) - num(b.i.hsk_order) || a.n - b.n)
     .map((x) => x.i);
@@ -167,7 +168,9 @@ function duoIds(duo) {
 }
 
 export function probableCandidates(items, cards, limit = Infinity, have = studied(cards), duo = null) {
-  const only = duo && duo.only ? duoIds(duo) : null;
+  const ids = duo ? duoIds(duo) : null;
+  // gap words on: others are probed only once every Duolingo word has been started
+  const only = ids && (duo.only || [...ids].some((id) => !have.has(id))) ? ids : null;
   let hit = probOrders.get(items);
   if (!hit || hit.length !== items.length) {
     const num = (v) => (v == null ? Infinity : v);
